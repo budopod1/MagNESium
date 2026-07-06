@@ -1,4 +1,15 @@
-use std::fmt;
+use std::{fmt, fs, io, path};
+
+enum NametableMirroring {
+    Horizontal,
+    Vertical
+}
+
+struct CartridgeInfo {
+    prg_rom: Vec<u8>,
+    chr_rom: Vec<u8>,
+    nametable_mirroring: NametableMirroring
+}
 
 #[derive(Copy, Clone)]
 struct Flags {
@@ -20,19 +31,41 @@ struct Registers {
     pc: u16,
 }
 
-const MEMORY_SIZE: usize = 0x10000;
+struct RAMMemDev {
+    bytes: Vec<u8>,
+    mask: u16
+}
 
-struct CPUMemory {
-    bytes: [u8; MEMORY_SIZE]
+struct ROMMemDev {
+    bytes: Vec<u8>,
+    mask: u16
+}
+
+enum MemDev {
+    RAM {ram: RAMMemDev},
+    OpenBus,
+    ROM {rom: ROMMemDev},
+    Log
+}
+
+struct MemMap {
+    devs: Vec<MemDev>,
+    mapping: [u8; 0x10000],
+    last_read: u8
 }
 
 struct CPU {
     registers: Registers,
-    memory: CPUMemory,
+    memory: MemMap,
+}
+
+struct PPU {
+    nametable_mirroring: NametableMirroring
 }
 
 struct State {
     cpu: CPU,
+    ppu: PPU,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -172,14 +205,14 @@ impl Flags {
     }
 
     fn from_byte(byte: u8) -> Flags {
-        return Flags {
+        Flags {
             c: (byte & 0x1) != 0,
             z: (byte & 0x2) != 0,
             i: (byte & 0x4) != 0,
             d: (byte & 0x8) != 0,
             v: (byte & 0x40) != 0,
             n: (byte & 0x80) != 0,
-        };
+        }
     }
     
     fn update_zn(self: &mut Flags, val: u8) {
@@ -200,12 +233,94 @@ impl fmt::Display for Registers {
     }
 }
 
-impl CPUMemory {
-    fn dump(self: &CPUMemory, from: usize, to: usize) {
+impl RAMMemDev {
+    fn new(size: usize) -> RAMMemDev {
+        if size & (size - 1) != 0 {
+            panic!("RAM size must be power of two");
+        }
+        RAMMemDev { bytes: vec![0u8; size], mask: (size - 1) as u16 }
+    }
+}
+
+impl ROMMemDev {
+    fn new(bytes: Vec<u8>) -> ROMMemDev {
+        let len = bytes.len();
+        if len & (len - 1) != 0 {
+            panic!("ROM size must be power of two");
+        }
+        ROMMemDev { bytes, mask: (len - 1) as u16 }
+    }
+}
+
+impl MemDev {
+    fn get(self: &MemDev, addr: u16, open_bus: u8) -> u8 {
+        match self {
+            MemDev::RAM { ram } 
+                => ram.bytes[(addr & ram.mask) as usize],
+            MemDev::OpenBus => open_bus,
+            MemDev::ROM { rom }
+                => rom.bytes[(addr & rom.mask) as usize],
+            MemDev::Log => {
+                println!("read {addr:0>4x}");
+                0
+            }
+        }
+    }
+
+    fn set(self: &mut MemDev, addr: u16, val: u8) {
+        match self {
+            MemDev::RAM { ram }
+                => ram.bytes[(addr & ram.mask) as usize] = val,
+            MemDev::Log => println!("write {val:0>2x} to {addr:0>4x}"),
+            _ => ()
+        }
+    }
+}
+
+impl MemMap {
+    fn empty() -> MemMap {
+        MemMap {
+            devs: vec![MemDev::OpenBus],
+            mapping: [0; 0x10000],
+            last_read: 0
+        }
+    }
+
+    fn place_dev(self: &mut MemMap, start: u16, end: u16, dev: MemDev) {
+        self.devs.push(dev);
+        let dev_i = (self.devs.len() - 1) as u8;
+        for i in start..=end {
+            self.mapping[i as usize] = dev_i;
+        }
+    }
+
+    fn get_dev<T: Into<u16> + Copy>(self: &MemMap, addr: T) -> &MemDev {
+        &self.devs[self.mapping[addr.into() as usize] as usize]
+    }
+
+    fn get_dev_mut<T: Into<u16> + Copy>(self: &mut MemMap, addr: T) -> &mut MemDev {
+        &mut self.devs[self.mapping[addr.into() as usize] as usize]
+    }
+
+    fn _load_u8<T: Into<u16> + Copy>(self: &MemMap, addr: T) -> u8 {
+        self.get_dev(addr).get(addr.into(), self.last_read)
+    }
+
+    fn load_u8<T: Into<u16> + Copy>(self: &mut MemMap, addr: T) -> u8 {
+        let val = self._load_u8(addr);
+        self.last_read = val;
+        val
+    }
+
+    fn store_u8<T: Into<u16> + Copy>(self: &mut MemMap, addr: T, val: u8) {
+        self.get_dev_mut(addr).set(addr.into(), val);
+    }
+
+    fn dump(self: &MemMap, from: usize, to: usize) {
         if from > to {
             panic!("'from' must be less than or equal to 'to'");
         }
-        if to >= self.bytes.len() {
+        if to >= 0x10000 {
             panic!("'to' out of bounds")
         }
         let start = from & !0xF;
@@ -218,7 +333,7 @@ impl CPUMemory {
                 print!("{i:0>4x}:");
             }
             if i >= from && i <= to {
-                let byte = self.bytes[i as usize];
+                let byte = self._load_u8(i as u16);
                 print!(" {byte:0>2x}");
             } else {
                 print!("   ");
@@ -227,29 +342,19 @@ impl CPUMemory {
         print!("\n");
     }
 
-    fn bulk_write(self: &mut CPUMemory, start: usize, data: &[u8]) {
-        let end = start + data.len();
-        if end > self.bytes.len() {
-            panic!("CPUMemory bulk write goes out of bounds");
+    fn bulk_write(self: &mut MemMap, start: usize, data: &[u8]) {
+        for i in 0..data.len() {
+            self.store_u8((i+start) as u16, data[i]);
         }
-        self.bytes[start..end].copy_from_slice(data);
     }
 
-    fn load_u8<T: Into<u16>>(self: &CPUMemory, addr: T) -> u8 {
-        self.bytes[addr.into() as usize]
-    }
-
-    fn load_u16<T: Into<u16>>(self: &CPUMemory, addr: T) -> u16 {
+    fn load_u16<T: Into<u16>>(self: &mut MemMap, addr: T) -> u16 {
         let u16_addr = addr.into();
         self.load_u8(u16_addr) as u16
             + ((self.load_u8(u16_addr.wrapping_add(1)) as u16) << 8)
     }
 
-    fn store_u8<T: Into<u16>>(self: &mut CPUMemory, addr: T, val: u8) {
-        self.bytes[addr.into() as usize] = val
-    }
-
-    fn store_u16<T: Into<u16>>(self: &mut CPUMemory, addr: T, val: u16) {
+    fn store_u16<T: Into<u16>>(self: &mut MemMap, addr: T, val: u16) {
         let u16_addr = addr.into();
         self.store_u8(u16_addr, val as u8);
         self.store_u8(u16_addr.wrapping_add(1), (val >> 8) as u8);
@@ -438,9 +543,9 @@ impl CPU {
         self.registers.pc = self.memory.load_u16(0xFFFCu16);
     }
 
-    fn decode_operand(self: &CPU, addressing: Addressing) -> Operand {
-        let val_u8 = self.memory.load_u8(self.registers.pc.wrapping_add(1));
-        let val_u16 = self.memory.load_u16(self.registers.pc.wrapping_add(1));
+    fn decode_operand(self: &mut CPU, addressing: Addressing) -> Operand {
+        let val_u8 = self.memory.load_u8(self.registers.pc);
+        let val_u16 = self.memory.load_u16(self.registers.pc);
         match addressing {
             Addressing::Implied => Operand::None,
             Addressing::Accumulator => Operand::Accumulator,
@@ -458,15 +563,16 @@ impl CPU {
         }
     }
 
-    fn decode_instruction(self: &CPU) -> (Instruction, u16) {
-        let opcode_num = self.memory.bytes[self.registers.pc as usize];
+    fn decode_instruction(self: &mut CPU) -> Instruction {
+        let opcode_num = self.memory.load_u8(self.registers.pc);
+        self.registers.pc = self.registers.pc.wrapping_add(1);
         let (opcode, addressing) = decode_opcode(opcode_num);
         let operand = self.decode_operand(addressing);
-        let instruction_size = 1 + addressing.get_size();
-        return (Instruction {opcode, operand},instruction_size);
+        self.registers.pc = self.registers.pc.wrapping_add(addressing.get_size());
+        Instruction {opcode, operand}
     }
 
-    fn resolve_operand(self: &CPU, operand: Operand) -> ResolvedOperand {
+    fn resolve_operand(self: &mut CPU, operand: Operand) -> ResolvedOperand {
         match operand {
             Operand::None => ResolvedOperand::None,
             Operand::Accumulator => ResolvedOperand::Accumulator,
@@ -492,7 +598,7 @@ impl CPU {
         }
     }
 
-    fn load_operand(self: &CPU, operand: ResolvedOperand) -> u8 {
+    fn load_operand(self: &mut CPU, operand: ResolvedOperand) -> u8 {
         match operand {
             ResolvedOperand::Accumulator => self.registers.a,
             ResolvedOperand::Immediate { value } => value,
@@ -505,62 +611,9 @@ impl CPU {
         match operand {
             ResolvedOperand::Accumulator => self.registers.a = val,
             ResolvedOperand::Pointer { addr } => self.memory.store_u8(addr, val),
-            _ => panic!("Cannot save to {operand:?}")
+            _ => panic!("Cannot store to {operand:?}")
         }
     }
-
-    // fn load_operand(self: &CPU, operand: Operand) -> u8 {
-    //     match operand {
-    //         Operand::None => panic!("Cannot load from none operand"),
-    //         Operand::Accumulator => self.registers.a,
-    //         Operand::Immediate { value } => value,
-    //         Operand::Absolute { addr } => self.memory.load_u8(addr),
-    //         Operand::AbsoluteX { base }
-    //             => self.memory.load_u8(base.wrapping_add(self.registers.x as u16)),
-    //         Operand::AbsoluteY { base }
-    //             => self.memory.load_u8(base.wrapping_add(self.registers.y as u16)),
-    //         Operand::ZeroPage { addr } => self.memory.load_u8(addr),
-    //         Operand::ZeroPageX { base }
-    //             => self.memory.load_u8(base.wrapping_add(self.registers.x)),
-    //         Operand::ZeroPageY { base }
-    //             => self.memory.load_u8(base.wrapping_add(self.registers.y)),
-    //         Operand::Relative { offset: _ } => panic!("Cannot load from relative operand"),
-    //         Operand::IndexedIndirectX { base } => {
-    //             let ptr = self.memory.load_u16(base.wrapping_add(self.registers.x));
-    //             self.memory.load_u8(ptr)
-    //         },
-    //         Operand::IndirectIndexedY { addr } => {
-    //             let base = self.memory.load_u16(addr);
-    //             self.memory.load_u8(base.wrapping_add(self.registers.y as u16))
-    //         },
-    //         Operand::JMPIndirect { ptr: _ } => panic!("Cannot load from JMP indirect operand")
-    //     }
-    // }
-
-    // fn store_to_operand(self: &mut CPU, operand: Operand, value: u8) {
-    //     match operand {
-    //         Operand::Accumulator => self.registers.a = value,
-    //         Operand::Absolute { addr } => self.memory.store_u8(addr, value),
-    //         Operand::AbsoluteX { base }
-    //             => self.memory.store_u8(base.wrapping_add(self.registers.x as u16), value),
-    //         Operand::AbsoluteY { base }
-    //             => self.memory.store_u8(base.wrapping_add(self.registers.y as u16), value),
-    //         Operand::ZeroPage { addr } => self.memory.store_u8(addr, value),
-    //         Operand::ZeroPageX { base }
-    //             => self.memory.store_u8(base.wrapping_add(self.registers.x), value),
-    //         Operand::ZeroPageY { base }
-    //             => self.memory.store_u8(base.wrapping_add(self.registers.y), value),
-    //         Operand::IndexedIndirectX { base } => {
-    //             let ptr = self.memory.load_u16(base.wrapping_add(self.registers.x));
-    //             self.memory.store_u8(ptr, value)
-    //         },
-    //         Operand::IndirectIndexedY { addr } => {
-    //             let base = self.memory.load_u16(addr);
-    //             self.memory.store_u8(base.wrapping_add(self.registers.y as u16), value)
-    //         },
-    //         _ => panic!("Cannot store to operand {operand:?}")
-    //     }
-    // }
 
     fn push_u8(self: &mut CPU, val: u8) {
         self.memory.store_u8(self.registers.s as u16 + 0x100, val);
@@ -599,6 +652,7 @@ impl CPU {
     }
 
     fn execute_instruction(self: &mut CPU, instruction: Instruction) {
+        println!("{instruction:?}");
         let operand = self.resolve_operand(instruction.operand);
         match instruction.opcode {
             Opcode::BRK => {
@@ -841,13 +895,71 @@ impl CPU {
     }
 
     fn execute_next_instruction(self: &mut CPU) {
-        let (instruction, instruction_size) = self.decode_instruction();
-        self.registers.pc = self.registers.pc.wrapping_add(instruction_size);
+        let instruction = self.decode_instruction();
         self.execute_instruction(instruction);
     }
 }
 
-fn main() {
+fn load_cartridge(path: &path::Path) -> io::Result<CartridgeInfo> {
+    let contents = fs::read(path)?;
+    if !contents.starts_with(&[0x4E, 0x45, 0x53, 0x1A]) {
+        return Err(io::Error::other("Specified file is not iNES file"));
+    }
+    if contents.len() < 16 {
+        return Err(io::Error::other("iNES file has no header"));
+    }
+    let prg_rom_size = (contents[4] as usize) * 0x4000;
+    let chr_rom_size = (contents[5] as usize) * 0x2000;
+    let flags6 = contents[6];
+    let flags7 = contents[7];
+
+    let nametable_mirroring = if (flags6 & 1) == 0
+        {NametableMirroring::Horizontal} else {NametableMirroring::Vertical};
+
+
+    if (flags6 & 0b1110) != 0 {
+        return Err(io::Error::other("Unsuppported options requested in flags 6"));
+    }
+
+    if (flags7 & 0b11) != 0 {
+        return Err(io::Error::other("Unsuppported options requested in flags 7"));
+    }
+    
+    let mapper = (flags6 >> 4) + (flags7 & 0xF0);
+    if mapper != 0 {
+        return Err(io::Error::other("Only mapper zero is supported"));
+    }
+
+    let expected_len = 16 + prg_rom_size + chr_rom_size;
+    if contents.len() < expected_len {
+        return Err(io::Error::other("File too short"));
+    }
+
+    let mut i = 16;
+
+    let prg_rom = contents[i..i+prg_rom_size].to_vec();
+    i += prg_rom_size;
+
+    let chr_rom = contents[i..i+chr_rom_size].to_vec();
+
+    Ok(CartridgeInfo { prg_rom, chr_rom, nametable_mirroring })
+}
+
+fn create_initial_state(cartridge: CartridgeInfo) -> State {
+    let ppu = PPU {
+        nametable_mirroring: cartridge.nametable_mirroring
+    };
+
+    let mut memmap = MemMap::empty();
+    let ram = RAMMemDev::new(0x800);
+    memmap.place_dev(0, 0x1FFF, MemDev::RAM {ram});
+
+    let rom_bytes = cartridge.prg_rom;
+    let rom = ROMMemDev::new(rom_bytes);
+    memmap.place_dev(0x8000, 0xFFFF, MemDev::ROM {rom});
+
+    memmap.place_dev(0x2000, 0x401F, MemDev::Log);
+
     let mut state = State {
         cpu: CPU {
             registers: Registers {
@@ -865,16 +977,27 @@ fn main() {
                 s: 0xFD,
                 pc: 0,
             },
-            memory: CPUMemory {
-                bytes: [0; MEMORY_SIZE]
-            }
-        }
+            memory: memmap
+        },
+        ppu
     };
 
-    state.cpu.memory.bulk_write(0xFFFC, &[0x09, 0x10, 0x10, 0x00]);
-
     state.cpu.init_pc();
-    println!("{}", state.cpu.registers);
-    state.cpu.execute_next_instruction();
-    println!("{}", state.cpu.registers);
+
+    state
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = path::Path::new("Super Mario Bros. (Japan, USA).nes");
+    let cartridge = load_cartridge(path)?;
+
+    let mut state = create_initial_state(cartridge);
+
+    state.cpu.memory.dump(0x8000, 0x8010);
+
+    loop {
+        state.cpu.execute_next_instruction();
+    }
+    
+    Ok(())
 }
