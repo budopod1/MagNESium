@@ -1,4 +1,4 @@
-use std::{fmt, fs, io, path};
+use std::{cell::RefCell, error::Error, fmt, fs, io, path::Path, rc::Rc};
 
 enum NametableMirroring {
     Horizontal,
@@ -9,6 +9,47 @@ struct CartridgeInfo {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
     nametable_mirroring: NametableMirroring
+}
+
+#[derive(Copy, Clone)]
+struct PPUControl {
+    nametable_addr_1: bool,
+    nametable_addr_2: bool,
+    vram_incr_down: bool,
+    sprite_pattern_table: bool,
+    bg_pattern_table: bool,
+    height_16_sprites: bool,
+    enable_vblank_nmi: bool,
+}
+
+#[derive(Copy, Clone)]
+struct PPUMask {
+    grayscale: bool,
+    left_8_background: bool,
+    left_8_sprites: bool,
+    render_background: bool,
+    render_sprites: bool,
+    emphasize_red: bool,
+    emphasize_green: bool,
+    emphasize_blue: bool,
+}
+
+struct PPU {
+    io_latch: u8,
+    ctrl: PPUControl,
+    mask: PPUMask,
+    // determines whether to write the first or second byte of PPUADDR/PPUSCROLL
+    w_latch: bool,
+    x_scroll: u8,
+    y_scroll: u8,
+
+    oam: [u8; 256],
+    oam_addr: u8,
+    oam_dma_request: Option<u8>,
+
+    memory: PPUMemMap,
+    ppu_addr: u16,
+    read_buffer: u8,
 }
 
 #[derive(Copy, Clone)]
@@ -41,31 +82,84 @@ struct ROMMemDev {
     mask: u16
 }
 
+struct IORegistersMemDev {
+    ppu: Rc<RefCell<PPU>>,
+    controllers: Rc<RefCell<Controllers>>,
+}
+
 enum MemDev {
-    RAM {ram: RAMMemDev},
+    RAM {dev: RAMMemDev},
     OpenBus,
-    ROM {rom: ROMMemDev},
+    ROM {dev: ROMMemDev},
+    PPURegisters {ppu: Rc<RefCell<PPU>>},
+    IORegisters {dev: IORegistersMemDev},
+    PaletteRAM {bytes: [u8; 0x20]},
     Log
 }
 
-struct MemMap {
+struct MemMap<const N: usize> {
     devs: Vec<MemDev>,
-    mapping: [u8; 0x10000],
+    mapping: [u8; N],
     last_read: u8
+}
+
+type CPUMemMap = MemMap<0x10000>;
+
+type PPUMemMap = MemMap<0x4000>;
+
+enum InterruptType {
+    NMI,
+    IRQ,
+    BRK,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Instruction {
+    opcode: Opcode,
+    operand: Operand,
 }
 
 struct CPU {
     registers: Registers,
-    memory: MemMap,
+    memory: CPUMemMap,
 }
 
-struct PPU {
-    nametable_mirroring: NametableMirroring
+#[derive(Copy, Clone, Debug)]
+struct ControllerInput {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    a: bool,
+    b: bool,
+    select: bool,
+    start: bool,
+}
+
+struct FrameInput {
+    controller_1: ControllerInput,
+    controller_2: ControllerInput,
+}
+
+const FRAME_WIDTH: usize = 256;
+const FRAME_HEIGHT: usize = 240;
+
+struct FrameOutput {
+    picture: [u8; FRAME_WIDTH * FRAME_HEIGHT]
+}
+
+struct Controllers {
+    input_1: ControllerInput,
+    input_2: ControllerInput,
+    strobing: bool,
+    out_buffer_1: u8,
+    out_buffer_2: u8,
 }
 
 struct State {
     cpu: CPU,
-    ppu: PPU,
+    ppu: Rc<RefCell<PPU>>,
+    controllers: Rc<RefCell<Controllers>>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -172,10 +266,155 @@ enum Opcode {
     SED,
 }
 
-#[derive(Copy, Clone, Debug)]
-struct Instruction {
-    opcode: Opcode,
-    operand: Operand,
+impl CartridgeInfo {
+    fn load(path: &Path) -> io::Result<CartridgeInfo> {
+        let contents = fs::read(path)?;
+        if !contents.starts_with(&[0x4E, 0x45, 0x53, 0x1A]) {
+            return Err(io::Error::other("Specified file is not iNES file"));
+        }
+        if contents.len() < 16 {
+            return Err(io::Error::other("iNES file has no header"));
+        }
+        let prg_rom_size = (contents[4] as usize) * 0x4000;
+        let chr_rom_size = (contents[5] as usize) * 0x2000;
+        let flags6 = contents[6];
+        let flags7 = contents[7];
+
+        if chr_rom_size == 0 {
+            return Err(io::Error::other("CHR RAM is not supported"));
+        }
+
+        let nametable_mirroring = if (flags6 & 1) == 0
+            {NametableMirroring::Horizontal} else {NametableMirroring::Vertical};
+
+
+        if (flags6 & 0b1110) != 0 {
+            return Err(io::Error::other("Unsuppported options requested in flags 6"));
+        }
+
+        if (flags7 & 0b11) != 0 {
+            return Err(io::Error::other("Unsuppported options requested in flags 7"));
+        }
+        
+        let mapper = (flags6 >> 4) + (flags7 & 0xF0);
+        if mapper != 0 {
+            return Err(io::Error::other("Only mapper zero is supported"));
+        }
+
+        let expected_len = 16 + prg_rom_size + chr_rom_size;
+        if contents.len() < expected_len {
+            return Err(io::Error::other("File too short"));
+        }
+
+        let mut i = 16;
+
+        let prg_rom = contents[i..i+prg_rom_size].to_vec();
+        i += prg_rom_size;
+
+        let chr_rom = contents[i..i+chr_rom_size].to_vec();
+
+        Ok(CartridgeInfo { prg_rom, chr_rom, nametable_mirroring })
+    }
+}
+
+impl PPUControl {
+    fn from_byte(val: u8) -> PPUControl {
+        PPUControl {
+            nametable_addr_1: (val & 0x1) != 0,
+            nametable_addr_2: (val & 0x2) != 0,
+            vram_incr_down: (val & 0x4) != 0,
+            sprite_pattern_table: (val & 0x8) != 0,
+            bg_pattern_table: (val & 0x10) != 0,
+            height_16_sprites: (val & 0x20) != 0,
+            // ignore bit 6
+            enable_vblank_nmi: (val & 0x80) != 0,
+        }
+    }
+
+    fn default() -> PPUControl {
+        PPUControl::from_byte(0)
+    }
+}
+
+impl PPUMask {
+    fn from_byte(val: u8) -> PPUMask {
+        PPUMask {
+            grayscale: (val & 0x1) != 0,
+            left_8_background: (val & 0x2) != 0,
+            left_8_sprites: (val & 0x4) != 0,
+            render_background: (val & 0x8) != 0,
+            render_sprites: (val & 0x10) != 0,
+            emphasize_red: (val & 0x20) != 0,
+            emphasize_green: (val & 0x40) != 0,
+            emphasize_blue: (val & 0x80) != 0,
+        }
+    }
+
+    fn default() -> PPUMask {
+        PPUMask::from_byte(0)
+    }
+}
+
+impl PPU {
+    fn incr_ppu_addr(self: &mut PPU) {
+        self.ppu_addr += if self.ctrl.vram_incr_down {32} else {1};
+    }
+
+    fn handle_register_read(self: &mut PPU, addr: u16) -> u8 {
+        self.io_latch = match addr % 8 {
+            0x2 => todo!(),
+            0x4 => self.oam[self.oam_addr as usize],
+            0x7 => {
+                let result = self.read_buffer;
+                self.read_buffer = self.memory.load_u8(addr);
+                self.incr_ppu_addr();
+                result
+            },
+            _ => self.io_latch,
+        };
+        self.io_latch
+    }
+
+    fn handle_register_write(self: &mut PPU, addr: u16, val: u8) {
+        self.io_latch = val;
+        match addr % 8 {
+            0x0 => self.ctrl = PPUControl::from_byte(val),
+            0x1 => self.mask = PPUMask::from_byte(val),
+            // 0x2002 is read only
+            0x3 => self.oam_addr = val,
+            0x4 => {
+                self.oam[self.oam_addr as usize] = val;
+                self.oam_addr += 1;
+            },
+            0x5 => {
+                if self.w_latch {
+                    // 2nd write (w_latch is initially false)
+                    self.y_scroll = val;
+                } else {
+                    // 1st write
+                    self.x_scroll = val;
+                }
+                self.w_latch = !self.w_latch;
+            },
+            0x6 => {
+                if self.w_latch {
+                    // 2nd write (w_latch is initially false)
+                    self.ppu_addr &= 0xFF00;
+                    self.ppu_addr |= val as u16;
+                } else {
+                    // 1st write
+                    self.ppu_addr &= 0x00FF;
+                    self.ppu_addr |= (val as u16) << 8;
+                }
+                self.w_latch = !self.w_latch;
+            },
+            0x7 => {
+                self.memory.store_u8(self.ppu_addr, val);
+                self.incr_ppu_addr();
+            },
+            _ => (),
+        };
+    }
 }
 
 impl fmt::Display for Flags {
@@ -252,14 +491,108 @@ impl ROMMemDev {
     }
 }
 
+impl IORegistersMemDev {
+    fn read(self: &IORegistersMemDev, addr: u16, open_bus: u8) -> u8 {
+        match addr {
+            0x4015 => todo!(),
+            0x4016 => {
+                let mut controllers = self.controllers.borrow_mut();
+                // if the controllers are strobing, then the output buffer will
+                // be continuously reloaded
+                if controllers.strobing {
+                    controllers.out_buffer_1 = controllers.input_1.to_byte();
+                }
+                let bit = controllers.out_buffer_1 & 1;
+                // if the controllers are not strobing, out_buffer acts as a shift
+                // register. if they are, the value will not change
+                if !controllers.strobing {
+                    controllers.out_buffer_1 = controllers.out_buffer_1 >> 1 | 0x80;
+                }
+                bit | (open_bus & 0b11100000)
+            },
+            0x4017 => {
+                let mut controllers = self.controllers.borrow_mut();
+                if controllers.strobing {
+                    controllers.out_buffer_2 = controllers.input_2.to_byte();
+                }
+                let bit = controllers.out_buffer_2 & 1;
+                if !controllers.strobing {
+                    controllers.out_buffer_2 = controllers.out_buffer_2 >> 1 | 0x80;
+                }
+                bit | (open_bus & 0b11100000)
+            },
+            _ => open_bus,
+        }
+    }
+
+    fn write(self: &IORegistersMemDev, addr: u16, val: u8) {
+        match addr {
+            0x4000 => todo!(),
+            0x4001 => todo!(),
+            0x4002 => todo!(),
+            0x4003 => todo!(),
+            0x4004 => todo!(),
+            0x4005 => todo!(),
+            0x4006 => todo!(),
+            0x4007 => todo!(),
+            0x4008 => todo!(),
+            0x4009 => todo!(),
+            0x400B => todo!(),
+            0x400C => todo!(),
+            0x400D => todo!(),
+            0x400E => todo!(),
+            0x400F => todo!(),
+            0x4010 => todo!(),
+            0x4011 => todo!(),
+            0x4012 => todo!(),
+            0x4013 => todo!(),
+            0x4014 => self.ppu.borrow_mut().oam_dma_request = Option::Some(val),
+            0x4015 => todo!(),
+            0x4016 => {
+                let mut controllers = self.controllers.borrow_mut();
+                // if the controllerd *were* strobing, store the state
+                // if strobing is enabled, reads will themselves update the out_buffer
+                // only when strobing is disabled must the out_buffers be updated here
+                if controllers.strobing {
+                    controllers.out_buffer_1 = controllers.input_1.to_byte();
+                    controllers.out_buffer_2 = controllers.input_2.to_byte();
+                }
+                controllers.strobing = (val & 1) != 0;
+            },
+            0x4017 => todo!(),
+            _ => ()
+        }
+    }
+}
+
+fn map_palette_addr(addr: u16) -> usize {
+    // if the address refers to the first entry inside a palette
+    // which always has the first two bits clear
+    (if (addr & 0x3) == 0 {
+        // then we do not make a distrinction between sprite and background
+        // palettes, which are seperated by 0x10
+        addr & 0xF
+    } else {
+        // otherwise, find the index in the palette as normal, given
+        // that the size of the palette RAM is 0x20
+        addr & 0x1F
+    }) as usize
+}
+
 impl MemDev {
-    fn get(self: &MemDev, addr: u16, open_bus: u8) -> u8 {
+    fn read(self: &MemDev, addr: u16, open_bus: u8) -> u8 {
         match self {
-            MemDev::RAM { ram } 
-                => ram.bytes[(addr & ram.mask) as usize],
+            MemDev::RAM { dev } 
+                => dev.bytes[(addr & dev.mask) as usize],
             MemDev::OpenBus => open_bus,
-            MemDev::ROM { rom }
-                => rom.bytes[(addr & rom.mask) as usize],
+            MemDev::ROM { dev }
+                => dev.bytes[(addr & dev.mask) as usize],
+            MemDev::PPURegisters { ppu }
+                => ppu.borrow_mut().handle_register_read(addr),
+            MemDev::IORegisters { dev }
+                => dev.read(addr, open_bus),
+            MemDev::PaletteRAM { bytes }
+                => bytes[map_palette_addr(addr)],
             MemDev::Log => {
                 println!("read {addr:0>4x}");
                 0
@@ -267,60 +600,66 @@ impl MemDev {
         }
     }
 
-    fn set(self: &mut MemDev, addr: u16, val: u8) {
+    fn write(self: &mut MemDev, addr: u16, val: u8) {
         match self {
-            MemDev::RAM { ram }
-                => ram.bytes[(addr & ram.mask) as usize] = val,
+            MemDev::RAM { dev }
+                => dev.bytes[(addr & dev.mask) as usize] = val,
+            MemDev::PPURegisters { ppu }
+                => ppu.borrow_mut().handle_register_write(addr, val),
+            MemDev::IORegisters { dev }
+                => dev.write(addr, val),
+            MemDev::PaletteRAM { bytes }
+                => bytes[map_palette_addr(addr)] = val,
             MemDev::Log => println!("write {val:0>2x} to {addr:0>4x}"),
             _ => ()
         }
     }
 }
 
-impl MemMap {
-    fn empty() -> MemMap {
+impl<const N: usize> MemMap<N> {
+    fn empty() -> MemMap<N> {
         MemMap {
             devs: vec![MemDev::OpenBus],
-            mapping: [0; 0x10000],
+            mapping: [0; N],
             last_read: 0
         }
     }
 
-    fn place_dev(self: &mut MemMap, start: u16, end: u16, dev: MemDev) {
+    fn place_dev<T: Iterator<Item = u16>>(self: &mut MemMap<N>, dev: MemDev, span: T) {
         self.devs.push(dev);
         let dev_i = (self.devs.len() - 1) as u8;
-        for i in start..=end {
+        for i in span {
             self.mapping[i as usize] = dev_i;
         }
     }
 
-    fn get_dev<T: Into<u16> + Copy>(self: &MemMap, addr: T) -> &MemDev {
-        &self.devs[self.mapping[addr.into() as usize] as usize]
+    fn get_dev<T: Into<u16> + Copy>(self: &MemMap<N>, addr: T) -> &MemDev {
+        &self.devs[self.mapping[(addr.into() as usize) % N] as usize]
     }
 
-    fn get_dev_mut<T: Into<u16> + Copy>(self: &mut MemMap, addr: T) -> &mut MemDev {
-        &mut self.devs[self.mapping[addr.into() as usize] as usize]
+    fn get_dev_mut<T: Into<u16> + Copy>(self: &mut MemMap<N>, addr: T) -> &mut MemDev {
+        &mut self.devs[self.mapping[(addr.into() as usize) % N] as usize]
     }
 
-    fn _load_u8<T: Into<u16> + Copy>(self: &MemMap, addr: T) -> u8 {
-        self.get_dev(addr).get(addr.into(), self.last_read)
+    fn _load_u8<T: Into<u16> + Copy>(self: &MemMap<N>, addr: T) -> u8 {
+        self.get_dev(addr).read(addr.into(), self.last_read)
     }
 
-    fn load_u8<T: Into<u16> + Copy>(self: &mut MemMap, addr: T) -> u8 {
+    fn load_u8<T: Into<u16> + Copy>(self: &mut MemMap<N>, addr: T) -> u8 {
         let val = self._load_u8(addr);
         self.last_read = val;
         val
     }
 
-    fn store_u8<T: Into<u16> + Copy>(self: &mut MemMap, addr: T, val: u8) {
-        self.get_dev_mut(addr).set(addr.into(), val);
+    fn store_u8<T: Into<u16> + Copy>(self: &mut MemMap<N>, addr: T, val: u8) {
+        self.get_dev_mut(addr).write(addr.into(), val);
     }
 
-    fn dump(self: &MemMap, from: usize, to: usize) {
+    fn dump(self: &MemMap<N>, from: usize, to: usize) {
         if from > to {
             panic!("'from' must be less than or equal to 'to'");
         }
-        if to >= 0x10000 {
+        if to >= N {
             panic!("'to' out of bounds")
         }
         let start = from & !0xF;
@@ -342,19 +681,19 @@ impl MemMap {
         print!("\n");
     }
 
-    fn bulk_write(self: &mut MemMap, start: usize, data: &[u8]) {
+    fn bulk_write(self: &mut MemMap<N>, start: usize, data: &[u8]) {
         for i in 0..data.len() {
             self.store_u8((i+start) as u16, data[i]);
         }
     }
 
-    fn load_u16<T: Into<u16>>(self: &mut MemMap, addr: T) -> u16 {
+    fn load_u16<T: Into<u16>>(self: &mut MemMap<N>, addr: T) -> u16 {
         let u16_addr = addr.into();
         self.load_u8(u16_addr) as u16
             + ((self.load_u8(u16_addr.wrapping_add(1)) as u16) << 8)
     }
 
-    fn store_u16<T: Into<u16>>(self: &mut MemMap, addr: T, val: u16) {
+    fn store_u16<T: Into<u16>>(self: &mut MemMap<N>, addr: T, val: u16) {
         let u16_addr = addr.into();
         self.store_u8(u16_addr, val as u8);
         self.store_u8(u16_addr.wrapping_add(1), (val >> 8) as u8);
@@ -641,23 +980,25 @@ impl CPU {
         } as i16 as u16);
     }
 
-    fn trigger_interupt(self: &mut CPU, maskable: bool, b_bit: bool, nmi: bool) {
-        if maskable && self.registers.p.i {
+    fn trigger_interrupt(self: &mut CPU, interrupt_type: InterruptType) {
+        if matches!(interrupt_type, InterruptType::IRQ) && self.registers.p.i {
             return;
         }
         self.push_u16(self.registers.pc);
+        let b_bit = matches!(interrupt_type, InterruptType::BRK);
         self.push_u8(self.registers.p.to_byte(b_bit));
         self.registers.p.i = true;
-        self.registers.pc = self.memory.load_u16(if nmi {0xFFFAu16} else {0xFFFEu16});
+        let addr = if let InterruptType::NMI = interrupt_type
+            {0xFFFAu16} else {0xFFFEu16};
+        self.registers.pc = self.memory.load_u16(addr);
     }
 
     fn execute_instruction(self: &mut CPU, instruction: Instruction) {
-        println!("{instruction:?}");
         let operand = self.resolve_operand(instruction.operand);
         match instruction.opcode {
             Opcode::BRK => {
                 self.registers.pc = self.registers.pc.wrapping_add(1);
-                self.trigger_interupt(false, true, false);
+                self.trigger_interrupt(InterruptType::BRK);
             },
             Opcode::ORA => {
                 self.registers.a |= self.load_operand(operand);
@@ -900,104 +1241,166 @@ impl CPU {
     }
 }
 
-fn load_cartridge(path: &path::Path) -> io::Result<CartridgeInfo> {
-    let contents = fs::read(path)?;
-    if !contents.starts_with(&[0x4E, 0x45, 0x53, 0x1A]) {
-        return Err(io::Error::other("Specified file is not iNES file"));
-    }
-    if contents.len() < 16 {
-        return Err(io::Error::other("iNES file has no header"));
-    }
-    let prg_rom_size = (contents[4] as usize) * 0x4000;
-    let chr_rom_size = (contents[5] as usize) * 0x2000;
-    let flags6 = contents[6];
-    let flags7 = contents[7];
-
-    let nametable_mirroring = if (flags6 & 1) == 0
-        {NametableMirroring::Horizontal} else {NametableMirroring::Vertical};
-
-
-    if (flags6 & 0b1110) != 0 {
-        return Err(io::Error::other("Unsuppported options requested in flags 6"));
+impl ControllerInput {
+    fn unpressed() -> ControllerInput {
+        ControllerInput {
+            up: false, down: false, left: false, right: false, a: false, b: false,
+            select: false, start: false
+        }
     }
 
-    if (flags7 & 0b11) != 0 {
-        return Err(io::Error::other("Unsuppported options requested in flags 7"));
+    fn to_byte(&self) -> u8 {
+        (if self.right {0x1} else {0}
+            + if self.left {0x2} else {0}
+            + if self.down {0x4} else {0}
+            + if self.up {0x8} else {0}
+            + if self.start {0x10} else {0}
+            + if self.select {0x20} else {0}
+            + if self.b {0x40} else {0}
+            + if self.a {0x80} else {0})
     }
-    
-    let mapper = (flags6 >> 4) + (flags7 & 0xF0);
-    if mapper != 0 {
-        return Err(io::Error::other("Only mapper zero is supported"));
-    }
-
-    let expected_len = 16 + prg_rom_size + chr_rom_size;
-    if contents.len() < expected_len {
-        return Err(io::Error::other("File too short"));
-    }
-
-    let mut i = 16;
-
-    let prg_rom = contents[i..i+prg_rom_size].to_vec();
-    i += prg_rom_size;
-
-    let chr_rom = contents[i..i+chr_rom_size].to_vec();
-
-    Ok(CartridgeInfo { prg_rom, chr_rom, nametable_mirroring })
 }
 
-fn create_initial_state(cartridge: CartridgeInfo) -> State {
-    let ppu = PPU {
-        nametable_mirroring: cartridge.nametable_mirroring
-    };
+impl State {
+    fn initial_from_cartridge(cartridge: CartridgeInfo) -> Box<State> {
+        let controllers = Rc::new(RefCell::new(Controllers {
+            input_1: ControllerInput::unpressed(),
+            input_2: ControllerInput::unpressed(),
+            strobing: false,
+            out_buffer_1: 0xFF,
+            out_buffer_2: 0xFF,
+        }));
 
-    let mut memmap = MemMap::empty();
-    let ram = RAMMemDev::new(0x800);
-    memmap.place_dev(0, 0x1FFF, MemDev::RAM {ram});
+        let mut ppu_memmap = PPUMemMap::empty();
 
-    let rom_bytes = cartridge.prg_rom;
-    let rom = ROMMemDev::new(rom_bytes);
-    memmap.place_dev(0x8000, 0xFFFF, MemDev::ROM {rom});
-
-    memmap.place_dev(0x2000, 0x401F, MemDev::Log);
-
-    let mut state = State {
-        cpu: CPU {
-            registers: Registers {
-                a: 0,
-                x: 0,
-                y: 0,
-                p: Flags {
-                    c: false,
-                    z: false,
-                    i: false,
-                    d: false,
-                    n: false,
-                    v: false,
-                },
-                s: 0xFD,
-                pc: 0,
+        let chr_rom = ROMMemDev::new(cartridge.chr_rom);
+        ppu_memmap.place_dev(MemDev::ROM {dev: chr_rom}, 0x0..=0x1FFF);
+        
+        let nametable1 = RAMMemDev::new(0x400);
+        let nametable2 = RAMMemDev::new(0x400);
+        match cartridge.nametable_mirroring {
+            NametableMirroring::Horizontal => {
+                ppu_memmap.place_dev( 
+                    MemDev::RAM {dev: nametable1}, 0x2000..=0x27FF
+                );
+                ppu_memmap.place_dev(
+                    MemDev::RAM {dev: nametable2}, 0x2800..=0x2FFF
+                );
             },
-            memory: memmap
-        },
-        ppu
-    };
+            NametableMirroring::Vertical => {
+                ppu_memmap.place_dev( 
+                    MemDev::RAM {dev: nametable1},
+                    (0x2000..=0x23FF).chain(0x2800..=0x2B77)
+                );
+                ppu_memmap.place_dev( 
+                    MemDev::RAM {dev: nametable2}, 
+                    (0x2400..=0x27FF).chain(0x2C00..=0x2FFF)
+                );
+            },
+        }
 
-    state.cpu.init_pc();
+        ppu_memmap.place_dev(MemDev::PaletteRAM {bytes: [0; 0x20]}, 0x3F00..=0x3FFF);
 
-    state
+        let ppu = Rc::new(RefCell::new(PPU {
+            io_latch: 0,
+            ctrl: PPUControl::default(),
+            mask: PPUMask::default(),
+            w_latch: false,
+            x_scroll: 0,
+            y_scroll: 0,
+
+            oam: [0; 256],
+            oam_addr: 0,
+            oam_dma_request: Option::None,
+
+            memory: ppu_memmap,
+            ppu_addr: 0,
+            read_buffer: 0,
+        }));
+
+        let mut cpu_memmap = CPUMemMap::empty();
+        let cpu_ram = RAMMemDev::new(0x800);
+        cpu_memmap.place_dev(MemDev::RAM {dev: cpu_ram}, 0x0..=0x1FFF);
+
+        let prg_rom = ROMMemDev::new(cartridge.prg_rom);
+        cpu_memmap.place_dev(MemDev::ROM {dev: prg_rom}, 0x8000..=0xFFFF);
+
+        cpu_memmap.place_dev(
+            MemDev::PPURegisters {ppu: Rc::clone(&ppu)}, 0x2000..=0x3FFF
+        );
+
+        let io_registers = IORegistersMemDev {
+            ppu: Rc::clone(&ppu),
+            controllers: Rc::clone(&controllers),
+        };
+        cpu_memmap.place_dev(MemDev::IORegisters {dev: io_registers}, 0x4000..=0x401F);
+
+        let mut state = Box::new(State {
+            cpu: CPU {
+                registers: Registers {
+                    a: 0,
+                    x: 0,
+                    y: 0,
+                    p: Flags {
+                        c: false,
+                        z: false,
+                        i: false,
+                        d: false,
+                        n: false,
+                        v: false,
+                    },
+                    s: 0xFD,
+                    pc: 0,
+                },
+                memory: cpu_memmap
+            },
+            ppu,
+            controllers
+        });
+
+        state.cpu.init_pc();
+
+        state
+    }
+
+    fn update_ppu(self: &mut State) {
+        if let Some(oam_dma_addr_high) = self.ppu.borrow().oam_dma_request {
+            let oam_dma_addr = (oam_dma_addr_high as u16) << 8;
+            for i in 0..256 {
+                let val = self.cpu.memory.load_u8(oam_dma_addr + i);
+                self.cpu.memory.store_u8(0x2004u16, val);
+            }
+            self.ppu.borrow_mut().oam_dma_request = Option::None;
+        }
+    }
+
+    fn to_next_frame(self: &mut State, input: FrameInput) -> Box<FrameOutput> {
+        let mut controllers = self.controllers.borrow_mut();
+        controllers.input_1 = input.controller_1;
+        controllers.input_2 = input.controller_2;
+        drop(controllers);
+        
+        // this is an upper bound on how many instruction actually need to be run
+        for _ in 0..20000 {
+            self.cpu.execute_next_instruction();
+            self.update_ppu();
+        }
+        Box::new(FrameOutput {picture: [0; FRAME_WIDTH * FRAME_HEIGHT]})
+    }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = path::Path::new("Super Mario Bros. (Japan, USA).nes");
-    let cartridge = load_cartridge(path)?;
+fn main() -> Result<(), Box<dyn Error>> {
+    let path = Path::new("SMB1.nes");
+    let cartridge = CartridgeInfo::load(path)?;
 
-    let mut state = create_initial_state(cartridge);
+    let mut state = State::initial_from_cartridge(cartridge);
 
-    state.cpu.memory.dump(0x8000, 0x8010);
+    state.to_next_frame(FrameInput {
+        controller_1: ControllerInput::unpressed(),
+        controller_2: ControllerInput::unpressed()
+    });
 
-    loop {
-        state.cpu.execute_next_instruction();
-    }
+    println!("{}", state.cpu.registers);
     
     Ok(())
 }
