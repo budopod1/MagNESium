@@ -505,10 +505,15 @@ impl ROMMemDev {
     }
 }
 
+fn apu_stub_marker() {}
+
 impl IORegistersMemDev {
     fn read(self: &IORegistersMemDev, addr: u16, open_bus: u8) -> u8 {
         match addr {
-            0x4015 => todo!(),
+            0x4015 => {
+                apu_stub_marker();
+                open_bus & 0b100000
+            },
             0x4016 => {
                 let mut controllers = self.controllers.borrow_mut();
                 // if the controllers are strobing, then the output buffer will
@@ -541,27 +546,27 @@ impl IORegistersMemDev {
 
     fn write(self: &IORegistersMemDev, addr: u16, val: u8) {
         match addr {
-            0x4000 => todo!(),
-            0x4001 => todo!(),
-            0x4002 => todo!(),
-            0x4003 => todo!(),
-            0x4004 => todo!(),
-            0x4005 => todo!(),
-            0x4006 => todo!(),
-            0x4007 => todo!(),
-            0x4008 => todo!(),
-            0x4009 => todo!(),
-            0x400B => todo!(),
-            0x400C => todo!(),
-            0x400D => todo!(),
-            0x400E => todo!(),
-            0x400F => todo!(),
-            0x4010 => todo!(),
-            0x4011 => todo!(),
-            0x4012 => todo!(),
-            0x4013 => todo!(),
+            0x4000 => apu_stub_marker(),
+            0x4001 => apu_stub_marker(),
+            0x4002 => apu_stub_marker(),
+            0x4003 => apu_stub_marker(),
+            0x4004 => apu_stub_marker(),
+            0x4005 => apu_stub_marker(),
+            0x4006 => apu_stub_marker(),
+            0x4007 => apu_stub_marker(),
+            0x4008 => apu_stub_marker(),
+            0x4009 => apu_stub_marker(),
+            0x400B => apu_stub_marker(),
+            0x400C => apu_stub_marker(),
+            0x400D => apu_stub_marker(),
+            0x400E => apu_stub_marker(),
+            0x400F => apu_stub_marker(),
+            0x4010 => apu_stub_marker(),
+            0x4011 => apu_stub_marker(),
+            0x4012 => apu_stub_marker(),
+            0x4013 => apu_stub_marker(),
             0x4014 => self.ppu.borrow_mut().oam_dma_request = Option::Some(val),
-            0x4015 => todo!(),
+            0x4015 => apu_stub_marker(),
             0x4016 => {
                 let mut controllers = self.controllers.borrow_mut();
                 // if the controllerd *were* strobing, store the state
@@ -573,7 +578,7 @@ impl IORegistersMemDev {
                 }
                 controllers.strobing = (val & 1) != 0;
             },
-            0x4017 => todo!(),
+            0x4017 => apu_stub_marker(),
             _ => ()
         }
     }
