@@ -43,6 +43,10 @@ struct PPU {
     x_scroll: u8,
     y_scroll: u8,
 
+    sprite_0_hit_flag: bool,
+    sprite_overflow_flag: bool,
+    vblank_flag: bool,
+
     oam: [u8; 256],
     oam_addr: u8,
     oam_dma_request: Option<u8>,
@@ -122,6 +126,7 @@ struct Instruction {
 struct CPU {
     registers: Registers,
     memory: CPUMemMap,
+    last_nmi: bool
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -296,7 +301,7 @@ impl CartridgeInfo {
             return Err(io::Error::other("Unsuppported options requested in flags 7"));
         }
         
-        let mapper = (flags6 >> 4) + (flags7 & 0xF0);
+        let mapper = (flags6 >> 4) | (flags7 & 0xF0);
         if mapper != 0 {
             return Err(io::Error::other("Only mapper zero is supported"));
         }
@@ -357,12 +362,21 @@ impl PPUMask {
 
 impl PPU {
     fn incr_ppu_addr(self: &mut PPU) {
-        self.ppu_addr += if self.ctrl.vram_incr_down {32} else {1};
+        let incr = if self.ctrl.vram_incr_down {32} else {1};
+        self.ppu_addr = self.ppu_addr.wrapping_add(incr);
     }
 
     fn handle_register_read(self: &mut PPU, addr: u16) -> u8 {
         self.io_latch = match addr % 8 {
-            0x2 => todo!(),
+            0x2 => {
+                self.w_latch = false;
+                let result = (self.io_latch & 0b11111)
+                    | if self.sprite_0_hit_flag {0x20} else {0}
+                    | if self.sprite_overflow_flag {0x20} else {0}
+                    | if self.vblank_flag {0x20} else {0};
+                self.vblank_flag = false;
+                result
+            },
             0x4 => self.oam[self.oam_addr as usize],
             0x7 => {
                 let result = self.read_buffer;
@@ -384,7 +398,7 @@ impl PPU {
             0x3 => self.oam_addr = val,
             0x4 => {
                 self.oam[self.oam_addr as usize] = val;
-                self.oam_addr += 1;
+                self.oam_addr = self.oam_addr.wrapping_add(1);
             },
             0x5 => {
                 if self.w_latch {
@@ -434,13 +448,13 @@ impl fmt::Display for Flags {
 impl Flags {
     fn to_byte(self: Flags, b: bool) -> u8 {
         (if self.c {0x1} else {0}
-            + if self.z {0x2} else {0}
-            + if self.i {0x4} else {0}
-            + if self.d {0x8} else {0}
-            + if b {0x10} else {0}
-            + 0x20
-            + if self.v {0x40} else {0}
-            + if self.n {0x80} else {0})
+            | if self.z {0x2} else {0}
+            | if self.i {0x4} else {0}
+            | if self.d {0x8} else {0}
+            | if b {0x10} else {0}
+            | 0x20
+            | if self.v {0x40} else {0}
+            | if self.n {0x80} else {0})
     }
 
     fn from_byte(byte: u8) -> Flags {
@@ -690,7 +704,7 @@ impl<const N: usize> MemMap<N> {
     fn load_u16<T: Into<u16>>(self: &mut MemMap<N>, addr: T) -> u16 {
         let u16_addr = addr.into();
         self.load_u8(u16_addr) as u16
-            + ((self.load_u8(u16_addr.wrapping_add(1)) as u16) << 8)
+            | ((self.load_u8(u16_addr.wrapping_add(1)) as u16) << 8)
     }
 
     fn store_u16<T: Into<u16>>(self: &mut MemMap<N>, addr: T, val: u16) {
@@ -955,13 +969,13 @@ impl CPU {
     }
 
     fn push_u8(self: &mut CPU, val: u8) {
-        self.memory.store_u8(self.registers.s as u16 + 0x100, val);
+        self.memory.store_u8(self.registers.s as u16 | 0x100, val);
         self.registers.s = self.registers.s.wrapping_sub(1);
     }
 
     fn pop_u8(self: &mut CPU) -> u8 {
         self.registers.s = self.registers.s.wrapping_add(1);
-        self.memory.load_u8(self.registers.s as u16 + 0x100)
+        self.memory.load_u8(self.registers.s as u16 | 0x100)
     }
 
     fn push_u16(self: &mut CPU, val: u16) {
@@ -970,7 +984,7 @@ impl CPU {
     }
 
     fn pop_u16(self: &mut CPU) -> u16 {
-        self.pop_u8() as u16 + ((self.pop_u8() as u16) << 8)
+        self.pop_u8() as u16 | ((self.pop_u8() as u16) << 8)
     }
 
     fn do_branch(self: &mut CPU, operand: ResolvedOperand) {
@@ -1039,7 +1053,7 @@ impl CPU {
                 let mut val = self.load_operand(operand);
                 let old_c = self.registers.p.c;
                 self.registers.p.c = (val & 0x80) != 0;
-                val = (val << 1) + if old_c {1} else {0};
+                val = (val << 1) | if old_c {1} else {0};
                 self.store_to_operand(operand, val);
                 self.registers.p.update_zn(val);
             },
@@ -1076,7 +1090,7 @@ impl CPU {
                         } else {
                             ptr + 1
                         });
-                        low as u16 + ((high as u16) << 8)
+                        low as u16 | ((high as u16) << 8)
                     },
                     _ => panic!("Invalid operand for JMP {operand:?}")
                 }
@@ -1087,7 +1101,7 @@ impl CPU {
                 }
             },
             Opcode::CLI => self.registers.p.i = false,
-            Opcode::RTS => self.registers.pc = self.pop_u16() + 1,
+            Opcode::RTS => self.registers.pc = self.pop_u16().wrapping_add(1),
             Opcode::ADC => {
                 let o1 = self.registers.a;
                 let o2 = self.load_operand(operand);
@@ -1102,7 +1116,7 @@ impl CPU {
                 let mut val = self.load_operand(operand);
                 let old_c = self.registers.p.c;
                 self.registers.p.c = (val & 1) != 0;
-                val = (val >> 1) + if old_c {0x80} else {0};
+                val = (val >> 1) | if old_c {0x80} else {0};
                 self.registers.p.update_zn(val);
             },
             Opcode::PLA => {
@@ -1239,6 +1253,13 @@ impl CPU {
         let instruction = self.decode_instruction();
         self.execute_instruction(instruction);
     }
+
+    fn pull_nmi(&mut self, on: bool) {
+        if on && !self.last_nmi {
+            self.trigger_interrupt(InterruptType::NMI);
+        }
+        self.last_nmi = on;
+    }
 }
 
 impl ControllerInput {
@@ -1251,13 +1272,13 @@ impl ControllerInput {
 
     fn to_byte(&self) -> u8 {
         (if self.right {0x1} else {0}
-            + if self.left {0x2} else {0}
-            + if self.down {0x4} else {0}
-            + if self.up {0x8} else {0}
-            + if self.start {0x10} else {0}
-            + if self.select {0x20} else {0}
-            + if self.b {0x40} else {0}
-            + if self.a {0x80} else {0})
+            | if self.left {0x2} else {0}
+            | if self.down {0x4} else {0}
+            | if self.up {0x8} else {0}
+            | if self.start {0x10} else {0}
+            | if self.select {0x20} else {0}
+            | if self.b {0x40} else {0}
+            | if self.a {0x80} else {0})
     }
 }
 
@@ -1309,6 +1330,10 @@ impl State {
             x_scroll: 0,
             y_scroll: 0,
 
+            sprite_0_hit_flag: false,
+            sprite_overflow_flag: false,
+            vblank_flag: false,
+
             oam: [0; 256],
             oam_addr: 0,
             oam_dma_request: Option::None,
@@ -1352,7 +1377,8 @@ impl State {
                     s: 0xFD,
                     pc: 0,
                 },
-                memory: cpu_memmap
+                memory: cpu_memmap,
+                last_nmi: false,
             },
             ppu,
             controllers
@@ -1367,11 +1393,14 @@ impl State {
         if let Some(oam_dma_addr_high) = self.ppu.borrow().oam_dma_request {
             let oam_dma_addr = (oam_dma_addr_high as u16) << 8;
             for i in 0..256 {
-                let val = self.cpu.memory.load_u8(oam_dma_addr + i);
+                let val = self.cpu.memory.load_u8(oam_dma_addr | i);
                 self.cpu.memory.store_u8(0x2004u16, val);
             }
             self.ppu.borrow_mut().oam_dma_request = Option::None;
         }
+
+        let ppu = self.ppu.borrow();
+        self.cpu.pull_nmi(ppu.vblank_flag && ppu.ctrl.enable_vblank_nmi);
     }
 
     fn to_next_frame(self: &mut State, input: FrameInput) -> Box<FrameOutput> {
@@ -1379,7 +1408,7 @@ impl State {
         controllers.input_1 = input.controller_1;
         controllers.input_2 = input.controller_2;
         drop(controllers);
-        
+
         // this is an upper bound on how many instruction actually need to be run
         for _ in 0..20000 {
             self.cpu.execute_next_instruction();
