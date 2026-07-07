@@ -3,6 +3,10 @@ name = "q6502"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+instr_log = []
+track_fps = []
+
 [dependencies]
 softbuffer = "0.4.8"
 winit = "0.30.13"

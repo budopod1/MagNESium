@@ -219,8 +219,11 @@ impl<T: FnMut(FrameInput) -> Box<FrameOutput>> ApplicationHandler for WinitApp<T
 
                 wrapped_buffer.present().unwrap();
 
-                let elapsed = std::time::Instant::now() - self.start;
-                println!("{}", self.frame_counter as f32 / elapsed.as_secs_f32());
+                #[cfg(feature = "track_fps")]
+                {
+                    let elapsed = std::time::Instant::now() - self.start;
+                    println!("{}", self.frame_counter as f32 / elapsed.as_secs_f32());
+                }
             }
             WindowEvent::KeyboardInput { device_id: _, event, is_synthetic: _ } => {
                 let PhysicalKey::Code(code) = event.physical_key else {

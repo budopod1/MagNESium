@@ -44,7 +44,6 @@ struct PPU {
     y_scroll: u8,
 
     sprite_0_hit_flag: bool,
-    sprite_overflow_flag: bool,
     vblank_flag: bool,
 
     oam: [u8; 256],
@@ -123,10 +122,19 @@ struct Instruction {
     operand: Operand,
 }
 
+#[cfg(feature = "instr_log")]
+#[derive(Debug)]
+struct InstrLogItem {
+    instruction: Instruction,
+    addr: u16,
+}
+
 struct CPU {
     registers: Registers,
     memory: CPUMemMap,
-    last_nmi: bool
+    last_nmi: bool,
+    #[cfg(feature = "instr_log")]
+    instr_log: Vec<InstrLogItem>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -372,8 +380,8 @@ impl PPU {
                 self.w_latch = false;
                 let result = (self.io_latch & 0b11111)
                     | if self.sprite_0_hit_flag {0x20} else {0}
-                    | if self.sprite_overflow_flag {0x20} else {0}
-                    | if self.vblank_flag {0x20} else {0};
+                    // sprite overflow flag would go here
+                    | if self.vblank_flag {0x80} else {0};
                 self.vblank_flag = false;
                 result
             },
@@ -428,6 +436,12 @@ impl PPU {
             },
             _ => (),
         };
+    }
+
+    fn get_palette_color(&mut self, palette_no: u8, entry_no: u8, is_sprite: bool) -> u8 {
+        let addr = 0x3F00 | ((palette_no as u16) << 2) | (entry_no as u16)
+            | if is_sprite {0x10} else {0};
+        self.memory.load_u8(addr)
     }
 }
 
@@ -1112,7 +1126,7 @@ impl CPU {
                 let o2 = self.load_operand(operand);
                 let (v1, carry1) = o1.overflowing_add(o2);
                 let (v2, carry2) = v1.overflowing_add(if self.registers.p.c {1} else {0});
-                self.store_to_operand(operand, v2);
+                self.registers.a = v2;
                 self.registers.p.c = carry1 || carry2;
                 self.registers.p.v = ((v2 ^ o1) & (v2 ^ o2) & 0x80) != 0;
                 self.registers.p.update_zn(v2);
@@ -1229,7 +1243,7 @@ impl CPU {
                 let o2 = !self.load_operand(operand);
                 let (v1, carry1) = o1.overflowing_add(o2);
                 let (v2, carry2) = v1.overflowing_add(if self.registers.p.c {1} else {0});
-                self.store_to_operand(operand, v2);
+                self.registers.a = v2;
                 self.registers.p.c = carry1 || carry2;
                 self.registers.p.v = ((v2 ^ o1) & (v2 ^ o2) & 0x80) != 0;
                 self.registers.p.update_zn(v2);
@@ -1256,6 +1270,16 @@ impl CPU {
 
     fn execute_next_instruction(self: &mut CPU) {
         let instruction = self.decode_instruction();
+        
+        #[cfg(feature = "instr_log")]
+        {
+            // should this be a ring buffer? yes
+            self.instr_log.push(InstrLogItem { instruction, addr: self.registers.pc });
+            if self.instr_log.len() > 10 {
+                self.instr_log.remove(0);
+            }
+        }
+
         self.execute_instruction(instruction);
     }
 
@@ -1336,7 +1360,6 @@ impl State {
             y_scroll: 0,
 
             sprite_0_hit_flag: false,
-            sprite_overflow_flag: false,
             vblank_flag: false,
 
             oam: [0; 256],
@@ -1384,6 +1407,8 @@ impl State {
                 },
                 memory: cpu_memmap,
                 last_nmi: false,
+                #[cfg(feature = "instr_log")]
+                instr_log: vec![],
             },
             ppu,
             controllers
@@ -1394,22 +1419,45 @@ impl State {
         state
     }
 
-    fn update_ppu(self: &mut State) {
-        if let Some(oam_dma_addr_high) = self.ppu.borrow().oam_dma_request {
-            let oam_dma_addr = (oam_dma_addr_high as u16) << 8;
-            for i in 0..256 {
-                let val = self.cpu.memory.load_u8(oam_dma_addr | i);
-                self.cpu.memory.store_u8(0x2004u16, val);
-            }
-            self.ppu.borrow_mut().oam_dma_request = Option::None;
-        }
+    fn update_oam_dma(self: &mut State) {
+        let Some(oam_dma_addr_high) = self.ppu.borrow().oam_dma_request else {
+            return;
+        };
 
+        let oam_dma_addr = (oam_dma_addr_high as u16) << 8;
+        for i in 0..256 {
+            let val = self.cpu.memory.load_u8(oam_dma_addr | i);
+            self.cpu.memory.store_u8(0x2004u16, val);
+        }
+        self.ppu.borrow_mut().oam_dma_request = Option::None;
+    }
+
+    fn update_nmi(&mut self) {
         let ppu = self.ppu.borrow();
         self.cpu.pull_nmi(ppu.vblank_flag && ppu.ctrl.enable_vblank_nmi);
     }
 
+    fn execute_instruction(&mut self) {
+        self.cpu.execute_next_instruction();
+        self.update_oam_dma();
+        self.update_nmi();
+    }
+
     fn draw_frame(&mut self, output: &mut FrameOutput) {
-        output.picture.fill(23);
+        self.ppu.borrow_mut().vblank_flag = false;
+        self.update_nmi();
+
+        let mut ppu = self.ppu.borrow_mut();
+
+        for y in 0..FRAME_HEIGHT {
+            for x in 0..FRAME_WIDTH {
+                let color = Option::None;
+                output.picture[x + y * FRAME_WIDTH] = color
+                    .unwrap_or_else(|| ppu.get_palette_color(0, 0, false));
+            }
+        }
+
+        ppu.vblank_flag = true;
     }
 
     pub fn to_next_frame(self: &mut State, input: FrameInput) -> Box<FrameOutput> {
@@ -1420,8 +1468,7 @@ impl State {
 
         // this is an upper bound on how many instruction actually need to be run
         for _ in 0..20000 {
-            self.cpu.execute_next_instruction();
-            self.update_ppu();
+            self.execute_instruction();
         }
 
         let mut output = Box::new(FrameOutput {
