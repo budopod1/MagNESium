@@ -1,1425 +1,241 @@
-use std::{cell::RefCell, error::Error, fmt, fs, io, path::Path, rc::Rc};
+use std::{collections::HashSet, error::Error, num::NonZeroU32, path::Path, rc::Rc, time::Duration};
 
-enum NametableMirroring {
-    Horizontal,
-    Vertical
+use winit::{application::ApplicationHandler, event::WindowEvent, event_loop::{ActiveEventLoop, ControlFlow::{self, WaitUntil}, EventLoop, OwnedDisplayHandle}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
+
+mod emu;
+use crate::emu::*;
+
+struct WinitApp<T: FnMut(FrameInput) -> Box<FrameOutput>> {
+    context: softbuffer::Context<OwnedDisplayHandle>,
+    window: Option<Rc<Window>>,
+    surface_state: Option<softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>>,
+    frame_counter: u64,
+    start: std::time::Instant,
+    frame_fn: T,
+    last_output: Option<Box<FrameOutput>>,
+    crop_settings: CropSettings,
+    keysdown: HashSet<KeyCode>,
 }
 
-struct CartridgeInfo {
-    prg_rom: Vec<u8>,
-    chr_rom: Vec<u8>,
-    nametable_mirroring: NametableMirroring
+struct CropSettings {
+    left_crop: usize,
+    right_crop: usize,
+    top_crop: usize,
+    bottom_crop: usize,
 }
 
-#[derive(Copy, Clone)]
-struct PPUControl {
-    nametable_addr_1: bool,
-    nametable_addr_2: bool,
-    vram_incr_down: bool,
-    sprite_pattern_table: bool,
-    bg_pattern_table: bool,
-    height_16_sprites: bool,
-    enable_vblank_nmi: bool,
-}
-
-#[derive(Copy, Clone)]
-struct PPUMask {
-    grayscale: bool,
-    left_8_background: bool,
-    left_8_sprites: bool,
-    render_background: bool,
-    render_sprites: bool,
-    emphasize_red: bool,
-    emphasize_green: bool,
-    emphasize_blue: bool,
-}
-
-struct PPU {
-    io_latch: u8,
-    ctrl: PPUControl,
-    mask: PPUMask,
-    // determines whether to write the first or second byte of PPUADDR/PPUSCROLL
-    w_latch: bool,
-    x_scroll: u8,
-    y_scroll: u8,
-
-    sprite_0_hit_flag: bool,
-    sprite_overflow_flag: bool,
-    vblank_flag: bool,
-
-    oam: [u8; 256],
-    oam_addr: u8,
-    oam_dma_request: Option<u8>,
-
-    memory: PPUMemMap,
-    ppu_addr: u16,
-    read_buffer: u8,
-}
-
-#[derive(Copy, Clone)]
-struct Flags {
-    c: bool,
-    z: bool,
-    i: bool,
-    d: bool,
-    v: bool,
-    n: bool,
-}
-
-#[derive(Copy, Clone)]
-struct Registers {
-    a: u8,
-    x: u8,
-    y: u8,
-    p: Flags,
-    s: u8,
-    pc: u16,
-}
-
-struct RAMMemDev {
-    bytes: Vec<u8>,
-    mask: u16
-}
-
-struct ROMMemDev {
-    bytes: Vec<u8>,
-    mask: u16
-}
-
-struct IORegistersMemDev {
-    ppu: Rc<RefCell<PPU>>,
-    controllers: Rc<RefCell<Controllers>>,
-}
-
-enum MemDev {
-    RAM {dev: RAMMemDev},
-    OpenBus,
-    ROM {dev: ROMMemDev},
-    PPURegisters {ppu: Rc<RefCell<PPU>>},
-    IORegisters {dev: IORegistersMemDev},
-    PaletteRAM {bytes: [u8; 0x20]},
-    Log
-}
-
-struct MemMap<const N: usize> {
-    devs: Vec<MemDev>,
-    mapping: [u8; N],
-    last_read: u8
-}
-
-type CPUMemMap = MemMap<0x10000>;
-
-type PPUMemMap = MemMap<0x4000>;
-
-enum InterruptType {
-    NMI,
-    IRQ,
-    BRK,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct Instruction {
-    opcode: Opcode,
-    operand: Operand,
-}
-
-struct CPU {
-    registers: Registers,
-    memory: CPUMemMap,
-    last_nmi: bool
-}
-
-#[derive(Copy, Clone, Debug)]
-struct ControllerInput {
-    up: bool,
-    down: bool,
-    left: bool,
-    right: bool,
-    a: bool,
-    b: bool,
-    select: bool,
-    start: bool,
-}
-
-struct FrameInput {
-    controller_1: ControllerInput,
-    controller_2: ControllerInput,
-}
-
-const FRAME_WIDTH: usize = 256;
-const FRAME_HEIGHT: usize = 240;
-
-struct FrameOutput {
-    picture: [u8; FRAME_WIDTH * FRAME_HEIGHT]
-}
-
-struct Controllers {
-    input_1: ControllerInput,
-    input_2: ControllerInput,
-    strobing: bool,
-    out_buffer_1: u8,
-    out_buffer_2: u8,
-}
-
-struct State {
-    cpu: CPU,
-    ppu: Rc<RefCell<PPU>>,
-    controllers: Rc<RefCell<Controllers>>,
-}
-
-#[derive(Copy, Clone, Debug)]
-enum Addressing {
-    Implied,
-    Accumulator,
-    Immediate,
-    Absolute,
-    AbsoluteX,
-    AbsoluteY,
-    ZeroPage,
-    ZeroPageX,
-    ZeroPageY,
-    Relative,
-    IndexedIndirectX,
-    IndirectIndexedY,
-    JMPIndirect,
-}
-
-#[derive(Copy, Clone, Debug)]
-enum Operand {
-    None,
-    Accumulator,
-    Immediate {value: u8},
-    Absolute {addr: u16},
-    AbsoluteX {base: u16},
-    AbsoluteY {base: u16},
-    ZeroPage {addr: u8},
-    ZeroPageX {base: u8},
-    ZeroPageY {base: u8},
-    Relative {offset: i8},
-    IndexedIndirectX {base: u8},
-    IndirectIndexedY {addr: u8},
-    JMPIndirect {ptr: u16},
-}
-
-#[derive(Copy, Clone, Debug)]
-enum ResolvedOperand {
-    None,
-    Accumulator,
-    Immediate {value: u8},
-    Pointer {addr: u16},
-    Relative {offset: i8},
-    JMPIndirect {ptr: u16},
-}
-
-#[derive(Copy, Clone, Debug)]
-enum Opcode {
-    BRK,
-    ORA,
-    ASL,
-    PHP,
-    BPL,
-    CLC,
-    JSR,
-    AND,
-    BIT,
-    ROL,
-    PLP,
-    BMI,
-    SEC,
-    RTI,
-    EOR,
-    LSR,
-    PHA,
-    JMP,
-    BVC,
-    CLI,
-    RTS,
-    ADC,
-    ROR,
-    PLA,
-    BVS,
-    SEI,
-    STA,
-    STY,
-    STX,
-    DEY,
-    TXA,
-    BCC,
-    TYA,
-    TXS,
-    LDY,
-    LDA,
-    LDX,
-    TAY,
-    TAX,
-    BCS,
-    CLV,
-    TSX,
-    CPY,
-    CMP,
-    DEC,
-    INY,
-    DEX,
-    BNE,
-    CLD,
-    CPX,
-    SBC,
-    INC,
-    INX,
-    NOP,
-    BEQ,
-    SED,
-}
-
-impl CartridgeInfo {
-    fn load(path: &Path) -> io::Result<CartridgeInfo> {
-        let contents = fs::read(path)?;
-        if !contents.starts_with(&[0x4E, 0x45, 0x53, 0x1A]) {
-            return Err(io::Error::other("Specified file is not iNES file"));
-        }
-        if contents.len() < 16 {
-            return Err(io::Error::other("iNES file has no header"));
-        }
-        let prg_rom_size = (contents[4] as usize) * 0x4000;
-        let chr_rom_size = (contents[5] as usize) * 0x2000;
-        let flags6 = contents[6];
-        let flags7 = contents[7];
-
-        if chr_rom_size == 0 {
-            return Err(io::Error::other("CHR RAM is not supported"));
-        }
-
-        let nametable_mirroring = if (flags6 & 1) == 0
-            {NametableMirroring::Horizontal} else {NametableMirroring::Vertical};
-
-
-        if (flags6 & 0b1110) != 0 {
-            return Err(io::Error::other("Unsuppported options requested in flags 6"));
-        }
-
-        if (flags7 & 0b11) != 0 {
-            return Err(io::Error::other("Unsuppported options requested in flags 7"));
-        }
-        
-        let mapper = (flags6 >> 4) | (flags7 & 0xF0);
-        if mapper != 0 {
-            return Err(io::Error::other("Only mapper zero is supported"));
-        }
-
-        let expected_len = 16 + prg_rom_size + chr_rom_size;
-        if contents.len() < expected_len {
-            return Err(io::Error::other("File too short"));
-        }
-
-        let mut i = 16;
-
-        let prg_rom = contents[i..i+prg_rom_size].to_vec();
-        i += prg_rom_size;
-
-        let chr_rom = contents[i..i+chr_rom_size].to_vec();
-
-        Ok(CartridgeInfo { prg_rom, chr_rom, nametable_mirroring })
+fn map_palette_color(c: u8) -> u32 {
+    match c & 0x3F {
+        0x00 => 0x626262,
+        0x01 => 0x001c95,
+        0x02 => 0x1904ac,
+        0x03 => 0x42009d,
+        0x04 => 0x61006b,
+        0x05 => 0x6e0025,
+        0x06 => 0x650500,
+        0x07 => 0x491e00,
+        0x08 => 0x223700,
+        0x09 => 0x004900,
+        0x0a => 0x004f00,
+        0x0b => 0x004816,
+        0x0c => 0x00355e,
+        0x0d => 0x000000,
+        0x0e => 0x000000,
+        0x0f => 0x000000,
+        0x10 => 0xababab,
+        0x11 => 0x0c4edb,
+        0x12 => 0x3d2eff,
+        0x13 => 0x7115f3,
+        0x14 => 0x9b0bb9,
+        0x15 => 0xb01262,
+        0x16 => 0xa92704,
+        0x17 => 0x894600,
+        0x18 => 0x576600,
+        0x19 => 0x237f00,
+        0x1a => 0x008900,
+        0x1b => 0x008332,
+        0x1c => 0x006d90,
+        0x1d => 0x000000,
+        0x1e => 0x000000,
+        0x1f => 0x000000,
+        0x20 => 0xffffff,
+        0x21 => 0x57a5ff,
+        0x22 => 0x8287ff,
+        0x23 => 0xb46dff,
+        0x24 => 0xdf60ff,
+        0x25 => 0xf863c6,
+        0x26 => 0xf8746d,
+        0x27 => 0xde9020,
+        0x28 => 0xb3ae00,
+        0x29 => 0x81c800,
+        0x2a => 0x56d522,
+        0x2b => 0x3dd36f,
+        0x2c => 0x3ec1c8,
+        0x2d => 0x4e4e4e,
+        0x2e => 0x000000,
+        0x2f => 0x000000,
+        0x30 => 0xffffff,
+        0x31 => 0xbee0ff,
+        0x32 => 0xcdd4ff,
+        0x33 => 0xe0caff,
+        0x34 => 0xf1c4ff,
+        0x35 => 0xfcc4ef,
+        0x36 => 0xfdcace,
+        0x37 => 0xf5d4af,
+        0x38 => 0xe6df9c,
+        0x39 => 0xd3e99a,
+        0x3a => 0xc2efa8,
+        0x3b => 0xb7efc4,
+        0x3c => 0xb6eae5,
+        0x3d => 0xb8b8b8,
+        0x3e => 0x000000,
+        0x3f => 0x000000,
+        _ => unreachable!()
     }
 }
 
-impl PPUControl {
-    fn from_byte(val: u8) -> PPUControl {
-        PPUControl {
-            nametable_addr_1: (val & 0x1) != 0,
-            nametable_addr_2: (val & 0x2) != 0,
-            vram_incr_down: (val & 0x4) != 0,
-            sprite_pattern_table: (val & 0x8) != 0,
-            bg_pattern_table: (val & 0x10) != 0,
-            height_16_sprites: (val & 0x20) != 0,
-            // ignore bit 6
-            enable_vblank_nmi: (val & 0x80) != 0,
-        }
-    }
-
-    fn default() -> PPUControl {
-        PPUControl::from_byte(0)
-    }
-}
-
-impl PPUMask {
-    fn from_byte(val: u8) -> PPUMask {
-        PPUMask {
-            grayscale: (val & 0x1) != 0,
-            left_8_background: (val & 0x2) != 0,
-            left_8_sprites: (val & 0x4) != 0,
-            render_background: (val & 0x8) != 0,
-            render_sprites: (val & 0x10) != 0,
-            emphasize_red: (val & 0x20) != 0,
-            emphasize_green: (val & 0x40) != 0,
-            emphasize_blue: (val & 0x80) != 0,
-        }
-    }
-
-    fn default() -> PPUMask {
-        PPUMask::from_byte(0)
-    }
-}
-
-impl PPU {
-    fn incr_ppu_addr(self: &mut PPU) {
-        let incr = if self.ctrl.vram_incr_down {32} else {1};
-        self.ppu_addr = self.ppu_addr.wrapping_add(incr);
-    }
-
-    fn handle_register_read(self: &mut PPU, addr: u16) -> u8 {
-        self.io_latch = match addr % 8 {
-            0x2 => {
-                self.w_latch = false;
-                let result = (self.io_latch & 0b11111)
-                    | if self.sprite_0_hit_flag {0x20} else {0}
-                    | if self.sprite_overflow_flag {0x20} else {0}
-                    | if self.vblank_flag {0x20} else {0};
-                self.vblank_flag = false;
-                result
+impl<T: FnMut(FrameInput) -> Box<FrameOutput>> WinitApp<T> {
+    fn generate_frame_output(&mut self) -> Box<FrameOutput> {
+        let frame_input = FrameInput {
+            controller_1: ControllerInput {
+                up: self.keysdown.contains(&KeyCode::KeyW),
+                down: self.keysdown.contains(&KeyCode::KeyS),
+                left: self.keysdown.contains(&KeyCode::KeyA),
+                right: self.keysdown.contains(&KeyCode::KeyD),
+                a: self.keysdown.contains(&KeyCode::Space),
+                b: self.keysdown.contains(&KeyCode::ShiftLeft),
+                select: self.keysdown.contains(&KeyCode::KeyE),
+                start: self.keysdown.contains(&KeyCode::Enter),
             },
-            0x4 => self.oam[self.oam_addr as usize],
-            0x7 => {
-                let result = self.read_buffer;
-                self.read_buffer = self.memory.load_u8(addr);
-                self.incr_ppu_addr();
-                result
-            },
-            _ => self.io_latch,
+            controller_2: ControllerInput::unpressed(),
         };
-        self.io_latch
+        (self.frame_fn)(frame_input)
     }
 
-    fn handle_register_write(self: &mut PPU, addr: u16, val: u8) {
-        self.io_latch = val;
-        match addr % 8 {
-            0x0 => self.ctrl = PPUControl::from_byte(val),
-            0x1 => self.mask = PPUMask::from_byte(val),
-            // 0x2002 is read only
-            0x3 => self.oam_addr = val,
-            0x4 => {
-                self.oam[self.oam_addr as usize] = val;
-                self.oam_addr = self.oam_addr.wrapping_add(1);
-            },
-            0x5 => {
-                if self.w_latch {
-                    // 2nd write (w_latch is initially false)
-                    self.y_scroll = val;
-                } else {
-                    // 1st write
-                    self.x_scroll = val;
-                }
-                self.w_latch = !self.w_latch;
-            },
-            0x6 => {
-                if self.w_latch {
-                    // 2nd write (w_latch is initially false)
-                    self.ppu_addr &= 0xFF00;
-                    self.ppu_addr |= val as u16;
-                } else {
-                    // 1st write
-                    self.ppu_addr &= 0x00FF;
-                    self.ppu_addr |= (val as u16) << 8;
-                }
-                self.w_latch = !self.w_latch;
-            },
-            0x7 => {
-                self.memory.store_u8(self.ppu_addr, val);
-                self.incr_ppu_addr();
-            },
-            _ => (),
-        };
+    fn get_frame_output(&mut self) -> &FrameOutput {
+        let frames_len = Duration::from_secs_f64(self.frame_counter as f64 / 60.0);
+        let is_frame_wanted = std::time::Instant::now() > self.start + frames_len;
+        if matches!(self.last_output, Option::None) || is_frame_wanted {
+            self.last_output = Option::Some(self.generate_frame_output());
+            self.frame_counter += 1;
+        }
+        self.last_output.as_ref().unwrap()
     }
 }
 
-impl fmt::Display for Flags {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f, "{}{}{}{}{}{}",
-            if self.c {"C"} else {"c"},
-            if self.z {"Z"} else {"z"},
-            if self.i {"I"} else {"i"},
-            if self.d {"D"} else {"d"},
-            if self.v {"V"} else {"v"},
-            if self.n {"N"} else {"n"},
-        )
-    }
-}
-
-impl Flags {
-    fn to_byte(self: Flags, b: bool) -> u8 {
-        (if self.c {0x1} else {0}
-            | if self.z {0x2} else {0}
-            | if self.i {0x4} else {0}
-            | if self.d {0x8} else {0}
-            | if b {0x10} else {0}
-            | 0x20
-            | if self.v {0x40} else {0}
-            | if self.n {0x80} else {0})
+impl<T: FnMut(FrameInput) -> Box<FrameOutput>> ApplicationHandler for WinitApp<T> {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        debug_assert!(self.window.is_none());
+        let window = Rc::new(
+            el.create_window(Window::default_attributes()).unwrap()
+        );
+        self.window = Some(Rc::clone(&window));
+        self.surface_state = Some(
+            softbuffer::Surface::new(&self.context, window).unwrap()
+        );
     }
 
-    fn from_byte(byte: u8) -> Flags {
-        Flags {
-            c: (byte & 0x1) != 0,
-            z: (byte & 0x2) != 0,
-            i: (byte & 0x4) != 0,
-            d: (byte & 0x8) != 0,
-            v: (byte & 0x40) != 0,
-            n: (byte & 0x80) != 0,
-        }
-    }
-    
-    fn update_zn(self: &mut Flags, val: u8) {
-        self.z = val == 0;
-        self.n = (val & 0x80) != 0;
-    }
-}
+    fn window_event(
+        &mut self,
+        el: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let window = self.window.as_mut().unwrap();
 
-impl fmt::Display for Registers {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "A: 0x{:0>2x}", self.a)?;
-        writeln!(f, "X: 0x{:0>2x}", self.x)?;
-        writeln!(f, "Y: 0x{:0>2x}", self.y)?;
-        writeln!(f, "P: {}", self.p)?;
-        writeln!(f, "S: 0x{:0>2x}", self.s)?;
-        writeln!(f, "PC: 0x{:0>4x}", self.pc)?;
-        Ok(())
-    }
-}
-
-impl RAMMemDev {
-    fn new(size: usize) -> RAMMemDev {
-        if size & (size - 1) != 0 {
-            panic!("RAM size must be power of two");
-        }
-        RAMMemDev { bytes: vec![0u8; size], mask: (size - 1) as u16 }
-    }
-}
-
-impl ROMMemDev {
-    fn new(bytes: Vec<u8>) -> ROMMemDev {
-        let len = bytes.len();
-        if len & (len - 1) != 0 {
-            panic!("ROM size must be power of two");
-        }
-        ROMMemDev { bytes, mask: (len - 1) as u16 }
-    }
-}
-
-fn apu_stub_marker() {}
-
-impl IORegistersMemDev {
-    fn read(self: &IORegistersMemDev, addr: u16, open_bus: u8) -> u8 {
-        match addr {
-            0x4015 => {
-                apu_stub_marker();
-                open_bus & 0b100000
-            },
-            0x4016 => {
-                let mut controllers = self.controllers.borrow_mut();
-                // if the controllers are strobing, then the output buffer will
-                // be continuously reloaded
-                if controllers.strobing {
-                    controllers.out_buffer_1 = controllers.input_1.to_byte();
-                }
-                let bit = controllers.out_buffer_1 & 1;
-                // if the controllers are not strobing, out_buffer acts as a shift
-                // register. if they are, the value will not change
-                if !controllers.strobing {
-                    controllers.out_buffer_1 = controllers.out_buffer_1 >> 1 | 0x80;
-                }
-                bit | (open_bus & 0b11100000)
-            },
-            0x4017 => {
-                let mut controllers = self.controllers.borrow_mut();
-                if controllers.strobing {
-                    controllers.out_buffer_2 = controllers.input_2.to_byte();
-                }
-                let bit = controllers.out_buffer_2 & 1;
-                if !controllers.strobing {
-                    controllers.out_buffer_2 = controllers.out_buffer_2 >> 1 | 0x80;
-                }
-                bit | (open_bus & 0b11100000)
-            },
-            _ => open_bus,
-        }
-    }
-
-    fn write(self: &IORegistersMemDev, addr: u16, val: u8) {
-        match addr {
-            0x4000 => apu_stub_marker(),
-            0x4001 => apu_stub_marker(),
-            0x4002 => apu_stub_marker(),
-            0x4003 => apu_stub_marker(),
-            0x4004 => apu_stub_marker(),
-            0x4005 => apu_stub_marker(),
-            0x4006 => apu_stub_marker(),
-            0x4007 => apu_stub_marker(),
-            0x4008 => apu_stub_marker(),
-            0x4009 => apu_stub_marker(),
-            0x400B => apu_stub_marker(),
-            0x400C => apu_stub_marker(),
-            0x400D => apu_stub_marker(),
-            0x400E => apu_stub_marker(),
-            0x400F => apu_stub_marker(),
-            0x4010 => apu_stub_marker(),
-            0x4011 => apu_stub_marker(),
-            0x4012 => apu_stub_marker(),
-            0x4013 => apu_stub_marker(),
-            0x4014 => self.ppu.borrow_mut().oam_dma_request = Option::Some(val),
-            0x4015 => apu_stub_marker(),
-            0x4016 => {
-                let mut controllers = self.controllers.borrow_mut();
-                // if the controllerd *were* strobing, store the state
-                // if strobing is enabled, reads will themselves update the out_buffer
-                // only when strobing is disabled must the out_buffers be updated here
-                if controllers.strobing {
-                    controllers.out_buffer_1 = controllers.input_1.to_byte();
-                    controllers.out_buffer_2 = controllers.input_2.to_byte();
-                }
-                controllers.strobing = (val & 1) != 0;
-            },
-            0x4017 => apu_stub_marker(),
-            _ => ()
-        }
-    }
-}
-
-fn map_palette_addr(addr: u16) -> usize {
-    // if the address refers to the first entry inside a palette
-    // which always has the first two bits clear
-    (if (addr & 0x3) == 0 {
-        // then we do not make a distrinction between sprite and background
-        // palettes, which are seperated by 0x10
-        addr & 0xF
-    } else {
-        // otherwise, find the index in the palette as normal, given
-        // that the size of the palette RAM is 0x20
-        addr & 0x1F
-    }) as usize
-}
-
-impl MemDev {
-    fn read(self: &MemDev, addr: u16, open_bus: u8) -> u8 {
-        match self {
-            MemDev::RAM { dev } 
-                => dev.bytes[(addr & dev.mask) as usize],
-            MemDev::OpenBus => open_bus,
-            MemDev::ROM { dev }
-                => dev.bytes[(addr & dev.mask) as usize],
-            MemDev::PPURegisters { ppu }
-                => ppu.borrow_mut().handle_register_read(addr),
-            MemDev::IORegisters { dev }
-                => dev.read(addr, open_bus),
-            MemDev::PaletteRAM { bytes }
-                => bytes[map_palette_addr(addr)],
-            MemDev::Log => {
-                println!("read {addr:0>4x}");
-                0
-            }
-        }
-    }
-
-    fn write(self: &mut MemDev, addr: u16, val: u8) {
-        match self {
-            MemDev::RAM { dev }
-                => dev.bytes[(addr & dev.mask) as usize] = val,
-            MemDev::PPURegisters { ppu }
-                => ppu.borrow_mut().handle_register_write(addr, val),
-            MemDev::IORegisters { dev }
-                => dev.write(addr, val),
-            MemDev::PaletteRAM { bytes }
-                => bytes[map_palette_addr(addr)] = val,
-            MemDev::Log => println!("write {val:0>2x} to {addr:0>4x}"),
-            _ => ()
-        }
-    }
-}
-
-impl<const N: usize> MemMap<N> {
-    fn empty() -> MemMap<N> {
-        MemMap {
-            devs: vec![MemDev::OpenBus],
-            mapping: [0; N],
-            last_read: 0
-        }
-    }
-
-    fn place_dev<T: Iterator<Item = u16>>(self: &mut MemMap<N>, dev: MemDev, span: T) {
-        self.devs.push(dev);
-        let dev_i = (self.devs.len() - 1) as u8;
-        for i in span {
-            self.mapping[i as usize] = dev_i;
-        }
-    }
-
-    fn get_dev<T: Into<u16> + Copy>(self: &MemMap<N>, addr: T) -> &MemDev {
-        &self.devs[self.mapping[(addr.into() as usize) % N] as usize]
-    }
-
-    fn get_dev_mut<T: Into<u16> + Copy>(self: &mut MemMap<N>, addr: T) -> &mut MemDev {
-        &mut self.devs[self.mapping[(addr.into() as usize) % N] as usize]
-    }
-
-    fn _load_u8<T: Into<u16> + Copy>(self: &MemMap<N>, addr: T) -> u8 {
-        self.get_dev(addr).read(addr.into(), self.last_read)
-    }
-
-    fn load_u8<T: Into<u16> + Copy>(self: &mut MemMap<N>, addr: T) -> u8 {
-        let val = self._load_u8(addr);
-        self.last_read = val;
-        val
-    }
-
-    fn store_u8<T: Into<u16> + Copy>(self: &mut MemMap<N>, addr: T, val: u8) {
-        self.get_dev_mut(addr).write(addr.into(), val);
-    }
-
-    fn dump(self: &MemMap<N>, from: usize, to: usize) {
-        if from > to {
-            panic!("'from' must be less than or equal to 'to'");
-        }
-        if to >= N {
-            panic!("'to' out of bounds")
-        }
-        let start = from & !0xF;
-        let end = (to & !0xF) + 0x10;
-        for i in start..end {
-            if (i & 0xF) == 0 {
-                if i != start {
-                    print!("\n");
-                }
-                print!("{i:0>4x}:");
-            }
-            if i >= from && i <= to {
-                let byte = self._load_u8(i as u16);
-                print!(" {byte:0>2x}");
-            } else {
-                print!("   ");
-            }
-        }
-        print!("\n");
-    }
-
-    fn bulk_write(self: &mut MemMap<N>, start: usize, data: &[u8]) {
-        for i in 0..data.len() {
-            self.store_u8((i+start) as u16, data[i]);
-        }
-    }
-
-    fn load_u16<T: Into<u16>>(self: &mut MemMap<N>, addr: T) -> u16 {
-        let u16_addr = addr.into();
-        self.load_u8(u16_addr) as u16
-            | ((self.load_u8(u16_addr.wrapping_add(1)) as u16) << 8)
-    }
-
-    fn store_u16<T: Into<u16>>(self: &mut MemMap<N>, addr: T, val: u16) {
-        let u16_addr = addr.into();
-        self.store_u8(u16_addr, val as u8);
-        self.store_u8(u16_addr.wrapping_add(1), (val >> 8) as u8);
-    }
-}
-
-impl Addressing {
-    fn get_size(self: Addressing) -> u16 {
-        match self {
-            Addressing::Implied => 0,
-            Addressing::Accumulator => 0,
-            Addressing::Immediate => 1,
-            Addressing::Absolute => 2,
-            Addressing::AbsoluteX => 2,
-            Addressing::AbsoluteY => 2,
-            Addressing::ZeroPage => 1,
-            Addressing::ZeroPageX => 1,
-            Addressing::ZeroPageY => 1,
-            Addressing::Relative => 1,
-            Addressing::IndexedIndirectX => 1,
-            Addressing::IndirectIndexedY => 1,
-            Addressing::JMPIndirect => 2,
-        }
-    }
-}
-
-fn decode_opcode(h: u8) -> (Opcode, Addressing) {
-    match h {
-        0x00 => (Opcode::BRK, Addressing::Implied),
-        0x01 => (Opcode::ORA, Addressing::IndexedIndirectX),
-        0x05 => (Opcode::ORA, Addressing::ZeroPage),
-        0x06 => (Opcode::ASL, Addressing::ZeroPage),
-        0x08 => (Opcode::PHP, Addressing::Implied),
-        0x09 => (Opcode::ORA, Addressing::Immediate),
-        0x0a => (Opcode::ASL, Addressing::Accumulator),
-        0x0d => (Opcode::ORA, Addressing::Absolute),
-        0x0e => (Opcode::ASL, Addressing::Absolute),
-        0x10 => (Opcode::BPL, Addressing::Relative),
-        0x11 => (Opcode::ORA, Addressing::IndirectIndexedY),
-        0x15 => (Opcode::ORA, Addressing::ZeroPageX),
-        0x16 => (Opcode::ASL, Addressing::ZeroPageX),
-        0x18 => (Opcode::CLC, Addressing::Implied),
-        0x19 => (Opcode::ORA, Addressing::AbsoluteY),
-        0x1d => (Opcode::ORA, Addressing::AbsoluteX),
-        0x1e => (Opcode::ASL, Addressing::AbsoluteX),
-        0x20 => (Opcode::JSR, Addressing::Absolute),
-        0x21 => (Opcode::AND, Addressing::IndexedIndirectX),
-        0x24 => (Opcode::BIT, Addressing::ZeroPage),
-        0x25 => (Opcode::AND, Addressing::ZeroPage),
-        0x26 => (Opcode::ROL, Addressing::ZeroPage),
-        0x28 => (Opcode::PLP, Addressing::Implied),
-        0x29 => (Opcode::AND, Addressing::Immediate),
-        0x2a => (Opcode::ROL, Addressing::Accumulator),
-        0x2c => (Opcode::BIT, Addressing::Absolute),
-        0x2d => (Opcode::AND, Addressing::Absolute),
-        0x2e => (Opcode::ROL, Addressing::Absolute),
-        0x30 => (Opcode::BMI, Addressing::Relative),
-        0x31 => (Opcode::AND, Addressing::IndirectIndexedY),
-        0x35 => (Opcode::AND, Addressing::ZeroPageX),
-        0x36 => (Opcode::ROL, Addressing::ZeroPageX),
-        0x38 => (Opcode::SEC, Addressing::Implied),
-        0x39 => (Opcode::AND, Addressing::AbsoluteY),
-        0x3d => (Opcode::AND, Addressing::AbsoluteX),
-        0x3e => (Opcode::ROL, Addressing::AbsoluteX),
-        0x40 => (Opcode::RTI, Addressing::Implied),
-        0x41 => (Opcode::EOR, Addressing::IndexedIndirectX),
-        0x45 => (Opcode::EOR, Addressing::ZeroPage),
-        0x46 => (Opcode::LSR, Addressing::ZeroPage),
-        0x48 => (Opcode::PHA, Addressing::Implied),
-        0x49 => (Opcode::EOR, Addressing::Immediate),
-        0x4a => (Opcode::LSR, Addressing::Accumulator),
-        0x4c => (Opcode::JMP, Addressing::Absolute),
-        0x4d => (Opcode::EOR, Addressing::Absolute),
-        0x4e => (Opcode::LSR, Addressing::Absolute),
-        0x50 => (Opcode::BVC, Addressing::Relative),
-        0x51 => (Opcode::EOR, Addressing::IndirectIndexedY),
-        0x55 => (Opcode::EOR, Addressing::ZeroPageX),
-        0x56 => (Opcode::LSR, Addressing::ZeroPageX),
-        0x58 => (Opcode::CLI, Addressing::Implied),
-        0x59 => (Opcode::EOR, Addressing::AbsoluteY),
-        0x5d => (Opcode::EOR, Addressing::AbsoluteX),
-        0x5e => (Opcode::LSR, Addressing::AbsoluteX),
-        0x60 => (Opcode::RTS, Addressing::Implied),
-        0x61 => (Opcode::ADC, Addressing::IndexedIndirectX),
-        0x65 => (Opcode::ADC, Addressing::ZeroPage),
-        0x66 => (Opcode::ROR, Addressing::ZeroPage),
-        0x68 => (Opcode::PLA, Addressing::Implied),
-        0x69 => (Opcode::ADC, Addressing::Immediate),
-        0x6a => (Opcode::ROR, Addressing::Accumulator),
-        0x6c => (Opcode::JMP, Addressing::JMPIndirect),
-        0x6d => (Opcode::ADC, Addressing::Absolute),
-        0x6e => (Opcode::ROR, Addressing::Absolute),
-        0x70 => (Opcode::BVS, Addressing::Relative),
-        0x71 => (Opcode::ADC, Addressing::IndirectIndexedY),
-        0x75 => (Opcode::ADC, Addressing::ZeroPageX),
-        0x76 => (Opcode::ROR, Addressing::ZeroPageX),
-        0x78 => (Opcode::SEI, Addressing::Implied),
-        0x79 => (Opcode::ADC, Addressing::AbsoluteY),
-        0x7d => (Opcode::ADC, Addressing::AbsoluteX),
-        0x7e => (Opcode::ROR, Addressing::AbsoluteX),
-        0x81 => (Opcode::STA, Addressing::IndexedIndirectX),
-        0x84 => (Opcode::STY, Addressing::ZeroPage),
-        0x85 => (Opcode::STA, Addressing::ZeroPage),
-        0x86 => (Opcode::STX, Addressing::ZeroPage),
-        0x88 => (Opcode::DEY, Addressing::Implied),
-        0x8a => (Opcode::TXA, Addressing::Implied),
-        0x8c => (Opcode::STY, Addressing::Absolute),
-        0x8d => (Opcode::STA, Addressing::Absolute),
-        0x8e => (Opcode::STX, Addressing::Absolute),
-        0x90 => (Opcode::BCC, Addressing::Relative),
-        0x91 => (Opcode::STA, Addressing::IndirectIndexedY),
-        0x94 => (Opcode::STY, Addressing::ZeroPageX),
-        0x95 => (Opcode::STA, Addressing::ZeroPageX),
-        0x96 => (Opcode::STX, Addressing::ZeroPageY),
-        0x98 => (Opcode::TYA, Addressing::Implied),
-        0x99 => (Opcode::STA, Addressing::AbsoluteY),
-        0x9a => (Opcode::TXS, Addressing::Implied),
-        0x9d => (Opcode::STA, Addressing::AbsoluteX),
-        0xa0 => (Opcode::LDY, Addressing::Immediate),
-        0xa1 => (Opcode::LDA, Addressing::IndexedIndirectX),
-        0xa2 => (Opcode::LDX, Addressing::Immediate),
-        0xa4 => (Opcode::LDY, Addressing::ZeroPage),
-        0xa5 => (Opcode::LDA, Addressing::ZeroPage),
-        0xa6 => (Opcode::LDX, Addressing::ZeroPage),
-        0xa8 => (Opcode::TAY, Addressing::Implied),
-        0xa9 => (Opcode::LDA, Addressing::Immediate),
-        0xaa => (Opcode::TAX, Addressing::Implied),
-        0xac => (Opcode::LDY, Addressing::Absolute),
-        0xad => (Opcode::LDA, Addressing::Absolute),
-        0xae => (Opcode::LDX, Addressing::Absolute),
-        0xb0 => (Opcode::BCS, Addressing::Relative),
-        0xb1 => (Opcode::LDA, Addressing::IndirectIndexedY),
-        0xb4 => (Opcode::LDY, Addressing::ZeroPageX),
-        0xb5 => (Opcode::LDA, Addressing::ZeroPageX),
-        0xb6 => (Opcode::LDX, Addressing::ZeroPageY),
-        0xb8 => (Opcode::CLV, Addressing::Implied),
-        0xb9 => (Opcode::LDA, Addressing::AbsoluteY),
-        0xba => (Opcode::TSX, Addressing::Implied),
-        0xbc => (Opcode::LDY, Addressing::AbsoluteX),
-        0xbd => (Opcode::LDA, Addressing::AbsoluteX),
-        0xbe => (Opcode::LDX, Addressing::AbsoluteY),
-        0xc0 => (Opcode::CPY, Addressing::Immediate),
-        0xc1 => (Opcode::CMP, Addressing::IndexedIndirectX),
-        0xc4 => (Opcode::CPY, Addressing::ZeroPage),
-        0xc5 => (Opcode::CMP, Addressing::ZeroPage),
-        0xc6 => (Opcode::DEC, Addressing::ZeroPage),
-        0xc8 => (Opcode::INY, Addressing::Implied),
-        0xc9 => (Opcode::CMP, Addressing::Immediate),
-        0xca => (Opcode::DEX, Addressing::Implied),
-        0xcc => (Opcode::CPY, Addressing::Absolute),
-        0xcd => (Opcode::CMP, Addressing::Absolute),
-        0xce => (Opcode::DEC, Addressing::Absolute),
-        0xd0 => (Opcode::BNE, Addressing::Relative),
-        0xd1 => (Opcode::CMP, Addressing::IndirectIndexedY),
-        0xd5 => (Opcode::CMP, Addressing::ZeroPageX),
-        0xd6 => (Opcode::DEC, Addressing::ZeroPageX),
-        0xd8 => (Opcode::CLD, Addressing::Implied),
-        0xd9 => (Opcode::CMP, Addressing::AbsoluteY),
-        0xdd => (Opcode::CMP, Addressing::AbsoluteX),
-        0xde => (Opcode::DEC, Addressing::AbsoluteX),
-        0xe0 => (Opcode::CPX, Addressing::Immediate),
-        0xe1 => (Opcode::SBC, Addressing::IndexedIndirectX),
-        0xe4 => (Opcode::CPX, Addressing::ZeroPage),
-        0xe5 => (Opcode::SBC, Addressing::ZeroPage),
-        0xe6 => (Opcode::INC, Addressing::ZeroPage),
-        0xe8 => (Opcode::INX, Addressing::Implied),
-        0xe9 => (Opcode::SBC, Addressing::Immediate),
-        0xea => (Opcode::NOP, Addressing::Implied),
-        0xec => (Opcode::CPX, Addressing::Absolute),
-        0xed => (Opcode::SBC, Addressing::Absolute),
-        0xee => (Opcode::INC, Addressing::Absolute),
-        0xf0 => (Opcode::BEQ, Addressing::Relative),
-        0xf1 => (Opcode::SBC, Addressing::IndirectIndexedY),
-        0xf5 => (Opcode::SBC, Addressing::ZeroPageX),
-        0xf6 => (Opcode::INC, Addressing::ZeroPageX),
-        0xf8 => (Opcode::SED, Addressing::Implied),
-        0xf9 => (Opcode::SBC, Addressing::AbsoluteY),
-        0xfd => (Opcode::SBC, Addressing::AbsoluteX),
-        0xfe => (Opcode::INC, Addressing::AbsoluteX),
-        _ => panic!("Invalid opcode {h}")
-    }
-}
-
-impl CPU {
-    fn init_pc(self: &mut CPU) {
-        self.registers.pc = self.memory.load_u16(0xFFFCu16);
-    }
-
-    fn decode_operand(self: &mut CPU, addressing: Addressing) -> Operand {
-        let val_u8 = self.memory.load_u8(self.registers.pc);
-        let val_u16 = self.memory.load_u16(self.registers.pc);
-        match addressing {
-            Addressing::Implied => Operand::None,
-            Addressing::Accumulator => Operand::Accumulator,
-            Addressing::Immediate => Operand::Immediate {value: val_u8},
-            Addressing::Absolute => Operand::Absolute {addr: val_u16},
-            Addressing::AbsoluteX => Operand::AbsoluteX {base: val_u16},
-            Addressing::AbsoluteY => Operand::AbsoluteY {base: val_u16},
-            Addressing::ZeroPage => Operand::ZeroPage {addr: val_u8},
-            Addressing::ZeroPageX => Operand::ZeroPageX {base: val_u8},
-            Addressing::ZeroPageY => Operand::ZeroPageY {base: val_u8},
-            Addressing::Relative => Operand::Relative {offset: val_u8 as i8},
-            Addressing::IndexedIndirectX => Operand::IndexedIndirectX {base: val_u8},
-            Addressing::IndirectIndexedY => Operand::IndirectIndexedY {addr: val_u8},
-            Addressing::JMPIndirect => Operand::JMPIndirect {ptr: val_u16},
-        }
-    }
-
-    fn decode_instruction(self: &mut CPU) -> Instruction {
-        let opcode_num = self.memory.load_u8(self.registers.pc);
-        self.registers.pc = self.registers.pc.wrapping_add(1);
-        let (opcode, addressing) = decode_opcode(opcode_num);
-        let operand = self.decode_operand(addressing);
-        self.registers.pc = self.registers.pc.wrapping_add(addressing.get_size());
-        Instruction {opcode, operand}
-    }
-
-    fn resolve_operand(self: &mut CPU, operand: Operand) -> ResolvedOperand {
-        match operand {
-            Operand::None => ResolvedOperand::None,
-            Operand::Accumulator => ResolvedOperand::Accumulator,
-            Operand::Immediate { value } => ResolvedOperand::Immediate { value },
-            Operand::Absolute { addr } => ResolvedOperand::Pointer { addr },
-            Operand::AbsoluteX { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.x as u16) },
-            Operand::AbsoluteY { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.y as u16) },
-            Operand::ZeroPage { addr } => ResolvedOperand::Pointer { addr: addr as u16 },
-            Operand::ZeroPageX { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.x) as u16 },
-            Operand::ZeroPageY { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.y) as u16 },
-            Operand::Relative { offset } => ResolvedOperand::Relative { offset },
-            Operand::IndexedIndirectX { base } => ResolvedOperand::Pointer {
-                addr: self.memory.load_u16(base.wrapping_add(self.registers.x))
-            },
-            Operand::IndirectIndexedY { addr } => ResolvedOperand::Pointer {
-                addr: self.memory.load_u16(addr).wrapping_add(self.registers.y as u16)
-            },
-            Operand::JMPIndirect { ptr } => ResolvedOperand::JMPIndirect { ptr }
-        }
-    }
-
-    fn load_operand(self: &mut CPU, operand: ResolvedOperand) -> u8 {
-        match operand {
-            ResolvedOperand::Accumulator => self.registers.a,
-            ResolvedOperand::Immediate { value } => value,
-            ResolvedOperand::Pointer { addr } => self.memory.load_u8(addr),
-            _ => panic!("Cannot load from {operand:?}")
-        }
-    }
-
-    fn store_to_operand(self: &mut CPU, operand: ResolvedOperand, val: u8) {
-        match operand {
-            ResolvedOperand::Accumulator => self.registers.a = val,
-            ResolvedOperand::Pointer { addr } => self.memory.store_u8(addr, val),
-            _ => panic!("Cannot store to {operand:?}")
-        }
-    }
-
-    fn push_u8(self: &mut CPU, val: u8) {
-        self.memory.store_u8(self.registers.s as u16 | 0x100, val);
-        self.registers.s = self.registers.s.wrapping_sub(1);
-    }
-
-    fn pop_u8(self: &mut CPU) -> u8 {
-        self.registers.s = self.registers.s.wrapping_add(1);
-        self.memory.load_u8(self.registers.s as u16 | 0x100)
-    }
-
-    fn push_u16(self: &mut CPU, val: u16) {
-        self.push_u8((val >> 8) as u8);
-        self.push_u8(val as u8);
-    }
-
-    fn pop_u16(self: &mut CPU) -> u16 {
-        self.pop_u8() as u16 | ((self.pop_u8() as u16) << 8)
-    }
-
-    fn do_branch(self: &mut CPU, operand: ResolvedOperand) {
-        self.registers.pc = self.registers.pc.wrapping_add(match operand {
-            ResolvedOperand::Relative { offset } => offset,
-            _ => panic!("Relative operand required for branch")
-        } as i16 as u16);
-    }
-
-    fn trigger_interrupt(self: &mut CPU, interrupt_type: InterruptType) {
-        if matches!(interrupt_type, InterruptType::IRQ) && self.registers.p.i {
+        if window_id != window.id() {
             return;
         }
-        self.push_u16(self.registers.pc);
-        let b_bit = matches!(interrupt_type, InterruptType::BRK);
-        self.push_u8(self.registers.p.to_byte(b_bit));
-        self.registers.p.i = true;
-        let addr = if let InterruptType::NMI = interrupt_type
-            {0xFFFAu16} else {0xFFFEu16};
-        self.registers.pc = self.memory.load_u16(addr);
-    }
 
-    fn execute_instruction(self: &mut CPU, instruction: Instruction) {
-        let operand = self.resolve_operand(instruction.operand);
-        match instruction.opcode {
-            Opcode::BRK => {
-                self.registers.pc = self.registers.pc.wrapping_add(1);
-                self.trigger_interrupt(InterruptType::BRK);
-            },
-            Opcode::ORA => {
-                self.registers.a |= self.load_operand(operand);
-                self.registers.p.update_zn(self.registers.a);
-            },
-            Opcode::ASL => {
-                let mut val = self.load_operand(operand);
-                self.registers.p.c = (val & 0x80) != 0;
-                val <<= 1;
-                self.store_to_operand(operand, val);
-                self.registers.p.update_zn(val);
-            },
-            Opcode::PHP => self.push_u8(self.registers.p.to_byte(/*B: */true)),
-            Opcode::BPL => {
-                if !self.registers.p.n {
-                    self.do_branch(operand);
-                }
-            },
-            Opcode::CLC => self.registers.p.c = false,
-            Opcode::JSR => {
-                self.push_u16(self.registers.pc.wrapping_sub(1));
-                self.registers.pc = match operand {
-                    ResolvedOperand::Pointer { addr } => addr,
-                    _ => panic!("JSR requires pointer operand, not {operand:?}")
+        match event {
+            WindowEvent::RedrawRequested => {
+                let size = window.inner_size();
+                window.request_redraw();
+
+                let frame_output = self.get_frame_output();
+                let pic = frame_output.picture;
+
+                let Some(surface) = self.surface_state.as_mut() else {
+                    eprintln!("RedrawRequested fired before Resumed or after Suspended");
+                    return;
                 };
-            },
-            Opcode::AND => {
-                self.registers.a &= self.load_operand(operand);
-                self.registers.p.update_zn(self.registers.a);
-            },
-            Opcode::BIT => {
-                let val = self.load_operand(operand);
-                self.registers.p.z = (val & self.registers.a) == 0;
-                self.registers.p.v = (val & 0x40) != 0;
-                self.registers.p.n = (val & 0x80) != 0;
-            },
-            Opcode::ROL => {
-                let mut val = self.load_operand(operand);
-                let old_c = self.registers.p.c;
-                self.registers.p.c = (val & 0x80) != 0;
-                val = (val << 1) | if old_c {1} else {0};
-                self.store_to_operand(operand, val);
-                self.registers.p.update_zn(val);
-            },
-            Opcode::PLP => self.registers.p = Flags::from_byte(self.pop_u8()),
-            Opcode::BMI => {
-                if self.registers.p.n {
-                    self.do_branch(operand);
+
+                surface
+                    .resize(
+                        NonZeroU32::new(size.width).unwrap(),
+                        NonZeroU32::new(size.height).unwrap(),
+                    )
+                    .unwrap();
+
+                let mut wrapped_buffer = surface.buffer_mut().unwrap();
+                let buf_width = wrapped_buffer.width().get() as usize;
+                let buf_height = wrapped_buffer.height().get() as usize;
+                let buf: &mut [u32] = &mut wrapped_buffer;
+
+                // fill the background with black
+                buf.fill(0);
+
+                let crop = &self.crop_settings;
+                let show_width = FRAME_WIDTH - crop.left_crop - crop.right_crop;
+                let show_height = FRAME_HEIGHT - crop.top_crop - crop.bottom_crop;
+
+                let buf_ratio = buf_width as f32 / buf_height as f32;
+                let show_ratio = show_width as f32 / show_height as f32;
+
+                let mut start_x = 0;
+                let mut start_y = 0;
+
+                let inset_width;
+                let inset_height;
+                let scale;
+                if show_ratio > buf_ratio {
+                    inset_width = buf_width;
+                    scale = buf_width as f32 / show_width as f32;
+                    inset_height = (scale * show_height as f32) as usize;
+                    start_y = (buf_height - inset_height) / 2;
+                } else {
+                    inset_height = buf_height;
+                    scale = buf_height as f32 / show_height as f32;
+                    inset_width = (scale * show_width as f32) as usize;
+                    start_x = (buf_width - inset_width) / 2;
                 }
-            },
-            Opcode::SEC => self.registers.p.c = true,
-            Opcode::RTI => {
-                self.registers.p = Flags::from_byte(self.pop_u8());
-                self.registers.pc = self.pop_u16();
-            },
-            Opcode::EOR => {
-                self.registers.a ^= self.load_operand(operand);
-                self.registers.p.update_zn(self.registers.a);
-            },
-            Opcode::LSR => {
-                let mut val = self.load_operand(operand);
-                self.registers.p.c = (val & 1) != 0;
-                val >>= 1;
-                self.store_to_operand(operand, val);
-                self.registers.p.update_zn(val);
-            },
-            Opcode::PHA => self.push_u8(self.registers.a),
-            Opcode::JMP => {
-                self.registers.pc = match operand {
-                    ResolvedOperand::Pointer { addr } => addr,
-                    ResolvedOperand::JMPIndirect { ptr } => {
-                        let low = self.memory.load_u8(ptr);
-                        let high = self.memory.load_u8(if (ptr & 0xFF) == 0xFF {
-                            ptr & !0xFF
-                        } else {
-                            ptr + 1
-                        });
-                        low as u16 | ((high as u16) << 8)
-                    },
-                    _ => panic!("Invalid operand for JMP {operand:?}")
+
+                let buf_offset = start_x + start_y * buf_width;
+
+                let x_map: Vec<usize> = (0..inset_width)
+                    .map(|inset_x| (inset_x as f32 / scale) as usize + crop.left_crop)
+                    .collect();
+
+                for inset_y in 0..inset_height {
+                    let pic_y = (inset_y as f32 / scale) as usize + crop.top_crop;
+                    let mut buf_i = inset_y * buf_width + buf_offset;
+                    for inset_x in 0..inset_width {
+                        let pic_x = x_map[inset_x];
+                        let pic_i = pic_x + pic_y * FRAME_WIDTH;
+                        buf[buf_i] = map_palette_color(pic[pic_i]);
+                        buf_i += 1;
+                    }
                 }
-            },
-            Opcode::BVC => {
-                if !self.registers.p.v {
-                    self.do_branch(operand);
-                }
-            },
-            Opcode::CLI => self.registers.p.i = false,
-            Opcode::RTS => self.registers.pc = self.pop_u16().wrapping_add(1),
-            Opcode::ADC => {
-                let o1 = self.registers.a;
-                let o2 = self.load_operand(operand);
-                let (v1, carry1) = o1.overflowing_add(o2);
-                let (v2, carry2) = v1.overflowing_add(if self.registers.p.c {1} else {0});
-                self.store_to_operand(operand, v2);
-                self.registers.p.c = carry1 || carry2;
-                self.registers.p.v = ((v2 ^ o1) & (v2 ^ o2) & 0x80) != 0;
-                self.registers.p.update_zn(v2);
-            },
-            Opcode::ROR => {
-                let mut val = self.load_operand(operand);
-                let old_c = self.registers.p.c;
-                self.registers.p.c = (val & 1) != 0;
-                val = (val >> 1) | if old_c {0x80} else {0};
-                self.registers.p.update_zn(val);
-            },
-            Opcode::PLA => {
-                self.registers.a = self.pop_u8();
-                self.registers.p.update_zn(self.registers.a);
-            },
-            Opcode::BVS => {
-                if self.registers.p.v {
-                    self.do_branch(operand);
-                }
-            },
-            Opcode::SEI => self.registers.p.i = true,
-            Opcode::STA => self.store_to_operand(operand, self.registers.a),
-            Opcode::STY => self.store_to_operand(operand, self.registers.y),
-            Opcode::STX => self.store_to_operand(operand, self.registers.x),
-            Opcode::DEY => {
-                let y = self.registers.y.wrapping_sub(1);
-                self.registers.y = y;
-                self.registers.p.update_zn(y);
-            },
-            Opcode::TXA => {
-                self.registers.a = self.registers.x;
-                self.registers.p.update_zn(self.registers.a);
-            },
-            Opcode::BCC => {
-                if !self.registers.p.c {
-                    self.do_branch(operand);
-                }
-            },
-            Opcode::TYA => {
-                let y = self.registers.y;
-                self.registers.a = y;
-                self.registers.p.update_zn(y);
-            },
-            Opcode::TXS => self.registers.s = self.registers.x,
-            Opcode::LDY => {
-                self.registers.y = self.load_operand(operand);
-                self.registers.p.update_zn(self.registers.y);
-            },
-            Opcode::LDA => {
-                self.registers.a = self.load_operand(operand);
-                self.registers.p.update_zn(self.registers.a);
-            },
-            Opcode::LDX => {
-                self.registers.x = self.load_operand(operand);
-                self.registers.p.update_zn(self.registers.x);
-            },
-            Opcode::TAY => {
-                self.registers.y = self.registers.a;
-                self.registers.p.update_zn(self.registers.y);
-            },
-            Opcode::TAX => {
-                self.registers.x = self.registers.a;
-                self.registers.p.update_zn(self.registers.x);
-            },
-            Opcode::BCS => {
-                if self.registers.p.c {
-                    self.do_branch(operand);
-                }
-            },
-            Opcode::CLV => self.registers.p.v = false,
-            Opcode::TSX => {
-                self.registers.x = self.registers.s;
-                self.registers.p.update_zn(self.registers.x);
-            },
-            Opcode::CPY => {
-                let (val, carry) = self.registers.y.overflowing_sub(self.load_operand(operand));
-                self.registers.p.c = !carry;
-                self.registers.p.update_zn(val);
-            },
-            Opcode::CMP => {
-                let (val, carry) = self.registers.a.overflowing_sub(self.load_operand(operand));
-                self.registers.p.c = !carry;
-                self.registers.p.update_zn(val);
-            },
-            Opcode::DEC => {
-                let val = self.load_operand(operand).wrapping_sub(1);
-                self.store_to_operand(operand, val);
-                self.registers.p.update_zn(val);
-            },
-            Opcode::INY => {
-                let y = self.registers.y.wrapping_add(1);
-                self.registers.y = y;
-                self.registers.p.update_zn(y);
-            },
-            Opcode::DEX => {
-                let x = self.registers.x.wrapping_sub(1);
-                self.registers.x = x;
-                self.registers.p.update_zn(x);
-            },
-            Opcode::BNE => {
-                if !self.registers.p.z {
-                    self.do_branch(operand);
-                }
-            },
-            Opcode::CLD => self.registers.p.d = false,
-            Opcode::CPX => {
-                let (val, carry) = self.registers.x.overflowing_sub(self.load_operand(operand));
-                self.registers.p.c = !carry;
-                self.registers.p.update_zn(val);
-            },
-            Opcode::SBC => {
-                let o1 = self.registers.a;
-                // the only difference between this and addition is the bitwise NOT
-                let o2 = !self.load_operand(operand);
-                let (v1, carry1) = o1.overflowing_add(o2);
-                let (v2, carry2) = v1.overflowing_add(if self.registers.p.c {1} else {0});
-                self.store_to_operand(operand, v2);
-                self.registers.p.c = carry1 || carry2;
-                self.registers.p.v = ((v2 ^ o1) & (v2 ^ o2) & 0x80) != 0;
-                self.registers.p.update_zn(v2);
-            },
-            Opcode::INC => {
-                let val = self.load_operand(operand).wrapping_add(1);
-                self.store_to_operand(operand, val);
-                self.registers.p.update_zn(val);
-            },
-            Opcode::INX => {
-                let x = self.registers.x.wrapping_add(1);
-                self.registers.x = x;
-                self.registers.p.update_zn(x);
-            },
-            Opcode::NOP => (),
-            Opcode::BEQ => {
-                if self.registers.p.z {
-                    self.do_branch(operand);
-                }
-            },
-            Opcode::SED => self.registers.p.d = true,
-        }
-    }
 
-    fn execute_next_instruction(self: &mut CPU) {
-        let instruction = self.decode_instruction();
-        self.execute_instruction(instruction);
-    }
+                wrapped_buffer.present().unwrap();
 
-    fn pull_nmi(&mut self, on: bool) {
-        if on && !self.last_nmi {
-            self.trigger_interrupt(InterruptType::NMI);
-        }
-        self.last_nmi = on;
-    }
-}
-
-impl ControllerInput {
-    fn unpressed() -> ControllerInput {
-        ControllerInput {
-            up: false, down: false, left: false, right: false, a: false, b: false,
-            select: false, start: false
-        }
-    }
-
-    fn to_byte(&self) -> u8 {
-        (if self.right {0x1} else {0}
-            | if self.left {0x2} else {0}
-            | if self.down {0x4} else {0}
-            | if self.up {0x8} else {0}
-            | if self.start {0x10} else {0}
-            | if self.select {0x20} else {0}
-            | if self.b {0x40} else {0}
-            | if self.a {0x80} else {0})
-    }
-}
-
-impl State {
-    fn initial_from_cartridge(cartridge: CartridgeInfo) -> Box<State> {
-        let controllers = Rc::new(RefCell::new(Controllers {
-            input_1: ControllerInput::unpressed(),
-            input_2: ControllerInput::unpressed(),
-            strobing: false,
-            out_buffer_1: 0xFF,
-            out_buffer_2: 0xFF,
-        }));
-
-        let mut ppu_memmap = PPUMemMap::empty();
-
-        let chr_rom = ROMMemDev::new(cartridge.chr_rom);
-        ppu_memmap.place_dev(MemDev::ROM {dev: chr_rom}, 0x0..=0x1FFF);
-        
-        let nametable1 = RAMMemDev::new(0x400);
-        let nametable2 = RAMMemDev::new(0x400);
-        match cartridge.nametable_mirroring {
-            NametableMirroring::Horizontal => {
-                ppu_memmap.place_dev( 
-                    MemDev::RAM {dev: nametable1}, 0x2000..=0x27FF
-                );
-                ppu_memmap.place_dev(
-                    MemDev::RAM {dev: nametable2}, 0x2800..=0x2FFF
-                );
-            },
-            NametableMirroring::Vertical => {
-                ppu_memmap.place_dev( 
-                    MemDev::RAM {dev: nametable1},
-                    (0x2000..=0x23FF).chain(0x2800..=0x2B77)
-                );
-                ppu_memmap.place_dev( 
-                    MemDev::RAM {dev: nametable2}, 
-                    (0x2400..=0x27FF).chain(0x2C00..=0x2FFF)
-                );
-            },
-        }
-
-        ppu_memmap.place_dev(MemDev::PaletteRAM {bytes: [0; 0x20]}, 0x3F00..=0x3FFF);
-
-        let ppu = Rc::new(RefCell::new(PPU {
-            io_latch: 0,
-            ctrl: PPUControl::default(),
-            mask: PPUMask::default(),
-            w_latch: false,
-            x_scroll: 0,
-            y_scroll: 0,
-
-            sprite_0_hit_flag: false,
-            sprite_overflow_flag: false,
-            vblank_flag: false,
-
-            oam: [0; 256],
-            oam_addr: 0,
-            oam_dma_request: Option::None,
-
-            memory: ppu_memmap,
-            ppu_addr: 0,
-            read_buffer: 0,
-        }));
-
-        let mut cpu_memmap = CPUMemMap::empty();
-        let cpu_ram = RAMMemDev::new(0x800);
-        cpu_memmap.place_dev(MemDev::RAM {dev: cpu_ram}, 0x0..=0x1FFF);
-
-        let prg_rom = ROMMemDev::new(cartridge.prg_rom);
-        cpu_memmap.place_dev(MemDev::ROM {dev: prg_rom}, 0x8000..=0xFFFF);
-
-        cpu_memmap.place_dev(
-            MemDev::PPURegisters {ppu: Rc::clone(&ppu)}, 0x2000..=0x3FFF
-        );
-
-        let io_registers = IORegistersMemDev {
-            ppu: Rc::clone(&ppu),
-            controllers: Rc::clone(&controllers),
-        };
-        cpu_memmap.place_dev(MemDev::IORegisters {dev: io_registers}, 0x4000..=0x401F);
-
-        let mut state = Box::new(State {
-            cpu: CPU {
-                registers: Registers {
-                    a: 0,
-                    x: 0,
-                    y: 0,
-                    p: Flags {
-                        c: false,
-                        z: false,
-                        i: false,
-                        d: false,
-                        n: false,
-                        v: false,
-                    },
-                    s: 0xFD,
-                    pc: 0,
-                },
-                memory: cpu_memmap,
-                last_nmi: false,
-            },
-            ppu,
-            controllers
-        });
-
-        state.cpu.init_pc();
-
-        state
-    }
-
-    fn update_ppu(self: &mut State) {
-        if let Some(oam_dma_addr_high) = self.ppu.borrow().oam_dma_request {
-            let oam_dma_addr = (oam_dma_addr_high as u16) << 8;
-            for i in 0..256 {
-                let val = self.cpu.memory.load_u8(oam_dma_addr | i);
-                self.cpu.memory.store_u8(0x2004u16, val);
+                let elapsed = std::time::Instant::now() - self.start;
+                println!("{}", self.frame_counter as f32 / elapsed.as_secs_f32());
             }
-            self.ppu.borrow_mut().oam_dma_request = Option::None;
+            WindowEvent::KeyboardInput { device_id: _, event, is_synthetic: _ } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                if event.state.is_pressed() {
+                    self.keysdown.insert(code);
+                } else {
+                    self.keysdown.remove(&code);
+                }
+            }
+            WindowEvent::CloseRequested
+                => el.exit(),
+            _ => ()
         }
-
-        let ppu = self.ppu.borrow();
-        self.cpu.pull_nmi(ppu.vblank_flag && ppu.ctrl.enable_vblank_nmi);
-    }
-
-    fn to_next_frame(self: &mut State, input: FrameInput) -> Box<FrameOutput> {
-        let mut controllers = self.controllers.borrow_mut();
-        controllers.input_1 = input.controller_1;
-        controllers.input_2 = input.controller_2;
-        drop(controllers);
-
-        // this is an upper bound on how many instruction actually need to be run
-        for _ in 0..20000 {
-            self.cpu.execute_next_instruction();
-            self.update_ppu();
-        }
-        Box::new(FrameOutput {picture: [0; FRAME_WIDTH * FRAME_HEIGHT]})
     }
 }
 
@@ -1429,12 +245,30 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut state = State::initial_from_cartridge(cartridge);
 
-    state.to_next_frame(FrameInput {
-        controller_1: ControllerInput::unpressed(),
-        controller_2: ControllerInput::unpressed()
-    });
+    let event_loop = EventLoop::new().unwrap();
 
-    println!("{}", state.cpu.registers);
-    
+    event_loop.set_control_flow(ControlFlow::Poll);
+
+    let context = softbuffer::Context::new(event_loop.owned_display_handle()).unwrap();
+
+    let mut app = WinitApp {
+        context,
+        window: Option::None,
+        surface_state: Option::None,
+        frame_counter: 0,
+        start: std::time::Instant::now(),
+        frame_fn: |input| state.to_next_frame(input),
+        last_output: Option::None,
+        crop_settings: CropSettings {
+            left_crop: 0,
+            right_crop: 0,
+            top_crop: 8,
+            bottom_crop: 8,
+        },
+        keysdown: HashSet::new(),
+    };
+
+    event_loop.run_app(&mut app).unwrap();
+
     Ok(())
 }
