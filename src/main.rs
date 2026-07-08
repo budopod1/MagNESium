@@ -1,3 +1,5 @@
+#![allow(unused)]
+
 use std::{collections::HashSet, error::Error, num::NonZeroU32, path::Path, rc::Rc, time::Duration};
 
 use winit::{application::ApplicationHandler, event::WindowEvent, event_loop::{ActiveEventLoop, ControlFlow::{self, WaitUntil}, EventLoop, OwnedDisplayHandle}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
@@ -129,6 +131,7 @@ impl<T: FnMut(FrameInput) -> Box<FrameOutput>> ApplicationHandler for WinitApp<T
         let window = Rc::new(
             el.create_window(Window::default_attributes()).unwrap()
         );
+        window.set_title("Emulator");
         self.window = Some(Rc::clone(&window));
         self.surface_state = Some(
             softbuffer::Surface::new(&self.context, window).unwrap()
@@ -243,7 +246,10 @@ impl<T: FnMut(FrameInput) -> Box<FrameOutput>> ApplicationHandler for WinitApp<T
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let path = Path::new("SMB1.nes");
+    let mut args = std::env::args();
+    let file = args.nth(1).unwrap_or(String::from("SMB1.nes"));
+    let path = Path::new(&file);
+
     let cartridge = CartridgeInfo::load(path)?;
 
     let mut state = State::initial_from_cartridge(cartridge);
