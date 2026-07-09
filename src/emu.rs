@@ -29,17 +29,6 @@ enum SpriteHeight {
     Height16 = 16,
 }
 
-#[derive(Copy, Clone, Debug)]
-struct PPUControl {
-    nametable_8_x: bool,
-    nametable_8_y: bool,
-    vram_incr: VRAMIncr,
-    sprite_pattern_table: PatternTable,
-    bg_pattern_table: PatternTable,
-    sprite_height: SpriteHeight,
-    enable_vblank_nmi: bool,
-}
-
 #[derive(Copy, Clone)]
 struct PPUMask {
     grayscale: bool,
@@ -71,12 +60,18 @@ struct Sprite {
 
 struct PPU {
     io_latch: u8,
-    ctrl: PPUControl,
     mask: PPUMask,
-    // determines whether to write the first or second byte of PPUADDR/PPUSCROLL
-    w_latch: bool,
-    x_scroll: u8,
-    y_scroll: u8,
+
+    vram_incr: VRAMIncr,
+    sprite_pattern_table: PatternTable,
+    bg_pattern_table: PatternTable,
+    sprite_height: SpriteHeight,
+    enable_vblank_nmi: bool,
+    
+    v: u16,
+    t: u16,
+    x: u8,
+    w: bool,
 
     sprite_0_hit_flag: bool,
     vblank_flag: bool,
@@ -86,8 +81,6 @@ struct PPU {
     oam_dma_request: Option<u8>,
 
     memory: PPUMemMap,
-    ppu_addr_high_buf: u8,
-    ppu_addr: u16,
     read_buffer: u8,
 }
 
@@ -379,29 +372,6 @@ impl PatternTable {
     }
 }
 
-impl PPUControl {
-    fn from_byte(val: u8) -> PPUControl {
-        PPUControl {
-            nametable_8_x: (val & 0x1) != 0,
-            nametable_8_y: (val & 0x2) != 0,
-            vram_incr: if (val & 0x4) != 0 {VRAMIncr::Down} else {VRAMIncr::Across},
-            sprite_pattern_table: PatternTable::new((val & 0x8) != 0),
-            bg_pattern_table: PatternTable::new((val & 0x10) != 0),
-            sprite_height: if (val & 0x20) != 0 {
-                SpriteHeight::Height16
-            } else {
-                SpriteHeight::Height8
-            },
-            // ignore bit 6
-            enable_vblank_nmi: (val & 0x80) != 0,
-        }
-    }
-
-    fn default() -> PPUControl {
-        PPUControl::from_byte(0)
-    }
-}
-
 impl PPUMask {
     fn from_byte(val: u8) -> PPUMask {
         PPUMask {
@@ -423,14 +393,14 @@ impl PPUMask {
 
 impl PPU {
     fn incr_ppu_addr(self: &mut PPU) {
-        let incr = self.ctrl.vram_incr as u16;
-        self.ppu_addr = self.ppu_addr.wrapping_add(incr);
+        let incr = self.vram_incr as u16;
+        self.v = self.v.wrapping_add(incr);
     }
 
     fn handle_register_read(self: &mut PPU, addr: u16) -> u8 {
         self.io_latch = match addr % 8 {
             0x2 => {
-                self.w_latch = false;
+                self.w = false;
                 let result = (self.io_latch & 0b11111)
                     // sprite overflow flag would go here
                     | if self.sprite_0_hit_flag {0x40} else {0}
@@ -441,7 +411,7 @@ impl PPU {
             0x4 => self.oam[self.oam_addr as usize],
             0x7 => {
                 let result = self.read_buffer;
-                self.read_buffer = self.memory.load_u8(self.ppu_addr);
+                self.read_buffer = self.memory.load_u8(self.v);
                 self.incr_ppu_addr();
                 result
             },
@@ -454,7 +424,24 @@ impl PPU {
         // println!("{:x}: {:b}", addr, val);
         self.io_latch = val;
         match addr % 8 {
-            0x0 => self.ctrl = PPUControl::from_byte(val),
+            0x0 => {
+                self.t = (self.t & 0b111001111111111)
+                    | (((val & 0b11) as u16) << 10);
+                self.vram_incr = if (val & 0x4) != 0 {
+                    VRAMIncr::Down
+                } else {
+                    VRAMIncr::Across
+                };
+                self.sprite_pattern_table = PatternTable::new((val & 0x8) != 0);
+                self.bg_pattern_table = PatternTable::new((val & 0x10) != 0);
+                self.sprite_height = if (val & 0x20) != 0 {
+                    SpriteHeight::Height16
+                } else {
+                    SpriteHeight::Height8
+                };
+                // ignore bit 6
+                self.enable_vblank_nmi = (val & 0x80) != 0;
+            },
             0x1 => self.mask = PPUMask::from_byte(val),
             // 0x2002 is read only
             0x3 => self.oam_addr = val,
@@ -464,28 +451,32 @@ impl PPU {
                 self.oam_addr = self.oam_addr.wrapping_add(1);
             },
             0x5 => {
-                if self.w_latch {
-                    // 2nd write (w_latch is initially false)
-                    self.y_scroll = val;
-                } else {
+                if !self.w {
                     // 1st write
-                    self.x_scroll = val;
+                    self.t = (val >> 3) as u16 | (self.t & 0b111111111100000);
+                    self.x = val & 0b111;
+                } else {
+                    // 2nd write
+                    self.t = (self.t & 0b000110000011111)
+                        | (((val >> 3) as u16) << 5)
+                        | (((val & 0b111) as u16) << 12);
                 }
-                self.w_latch = !self.w_latch;
+                self.w = !self.w;
             },
             0x6 => {
-                if self.w_latch {
-                    // 2nd write (w_latch is initially false)
-                    self.ppu_addr = (val as u16)
-                        | ((self.ppu_addr_high_buf as u16) << 8);
-                } else {
+                if !self.w {
                     // 1st write
-                    self.ppu_addr_high_buf = val;
+                    self.t = (self.t & 0b000000011111111)
+                        | (((val & 0b111111) as u16) << 8);
+                } else {
+                    // 2nd write
+                    self.t = (self.t & 0b111111100000000) | (val as u16);
+                    self.v = self.t;
                 }
-                self.w_latch = !self.w_latch;
+                self.w = !self.w;
             },
             0x7 => {
-                self.memory.store_u8(self.ppu_addr, val);
+                self.memory.store_u8(self.v, val);
                 self.incr_ppu_addr();
             },
             _ => (),
@@ -498,28 +489,25 @@ impl PPU {
         self.memory.load_u8(addr)
     }
 
-    fn get_tile(&mut self, tile_x: u16, tile_y: u16) -> Tile {
-        let nametable_x = tile_x / 32;
-        let nametable_y = tile_y / 30;
-        let col = tile_x % 32;
-        let row = tile_y % 30;
-        let nametable_idx = (nametable_y & 1) << 1 | (nametable_x & 1);
+    fn get_tile(
+        &mut self, coarse_x: u16, coarse_y: u16, nametable_addr: u16
+    ) -> Tile {
         let id_addr = 0x2000
-            | (0x400 * nametable_idx) 
-            | (row << 5 | col);
+            | nametable_addr
+            | (coarse_y << 5 | coarse_x);
         let id = self.memory.load_u8(id_addr);
         let attr_addr = 0x23C0
-            | (0x400 * nametable_idx)
-            | ((row >> 2) << 3)
-            | (col >> 2);
+            | nametable_addr
+            | ((coarse_y >> 2) << 3)
+            | (coarse_x >> 2);
         let attr_byte = self.memory.load_u8(attr_addr);
-        let attr_shift = ((row & 0b10) << 1) + (col & 0b10);
+        let attr_shift = ((coarse_y & 0b10) << 1) + (coarse_x & 0b10);
         let palette = (attr_byte >> attr_shift) & 0b11;
         Tile {id, palette}
     }
 
     fn get_pattern_pixel(
-        &mut self, id: u8, fine_x: u16, fine_y: u16, flip_x: bool,
+        &mut self, id: u8, fine_x: u8, fine_y: u16, flip_x: bool,
         pattern_table: PatternTable
     ) -> u8 {
         let addr_1 = fine_y
@@ -537,7 +525,7 @@ impl PPU {
         let attrs = self.oam[oam_base | 2];
         let mut tile_idx = self.oam[oam_base | 1];
         let mut pattern_table = None;
-        if let SpriteHeight::Height16 = self.ctrl.sprite_height {
+        if let SpriteHeight::Height16 = self.sprite_height {
             pattern_table = Some(PatternTable::new((tile_idx & 1) != 0));
             tile_idx &= !1;
         }
@@ -558,15 +546,15 @@ impl PPU {
         if x_off < 0 || x_off >= 8 {
             return None;
         }
-        let mut fine_x = x_off as u16;
+        let fine_x = x_off as u8;
         let y_off = y - (sprite.y as usize);
         // y has already been checked for range
         let mut fine_y = y_off as u16;
         if sprite.flip_y {
-            fine_y = (self.ctrl.sprite_height as u16 - 1) - fine_y;
+            fine_y = (self.sprite_height as u16 - 1) - fine_y;
         }
         let pattern_table = sprite.pattern_table
-            .unwrap_or(self.ctrl.sprite_pattern_table);
+            .unwrap_or(self.sprite_pattern_table);
         Some(self.get_pattern_pixel(
             sprite.tile_idx, fine_x, fine_y,
             sprite.flip_x, pattern_table
@@ -1043,11 +1031,11 @@ fn decode_opcode(h: u8) -> (Opcode, Addressing) {
         0xf9 => (Opcode::SBC, Addressing::AbsoluteY),
         0xfd => (Opcode::SBC, Addressing::AbsoluteX),
         0xfe => (Opcode::INC, Addressing::AbsoluteX),
-        _ => panic!("Invalid opcode {h}")
-        // _ => {
-        //     println!("Ignoring invalid opcode {h}");
-        //     (Opcode::NOP, Addressing::Implied)
-        // }
+        // _ => panic!("Invalid opcode {h}")
+        _ => {
+            println!("Ignoring invalid opcode {h}");
+            (Opcode::NOP, Addressing::Implied)
+        }
     }
 }
 
@@ -1504,11 +1492,18 @@ impl State {
 
         let ppu = Rc::new(RefCell::new(PPU {
             io_latch: 0,
-            ctrl: PPUControl::default(),
             mask: PPUMask::default(),
-            w_latch: false,
-            x_scroll: 0,
-            y_scroll: 0,
+
+            vram_incr: VRAMIncr::Across,
+            sprite_pattern_table: PatternTable::new(false),
+            bg_pattern_table: PatternTable::new(false),
+            sprite_height: SpriteHeight::Height8,
+            enable_vblank_nmi: false,
+            
+            v: 0,
+            t: 0,
+            x: 0,
+            w: false,
 
             sprite_0_hit_flag: false,
             vblank_flag: false,
@@ -1518,8 +1513,6 @@ impl State {
             oam_dma_request: Option::None,
 
             memory: ppu_memmap,
-            ppu_addr_high_buf: 0,
-            ppu_addr: 0,
             read_buffer: 0,
         }));
 
@@ -1586,7 +1579,7 @@ impl State {
 
     fn update_nmi(&mut self) {
         let ppu = self.ppu.borrow();
-        self.cpu.pull_nmi(ppu.vblank_flag && ppu.ctrl.enable_vblank_nmi);
+        self.cpu.pull_nmi(ppu.vblank_flag && ppu.enable_vblank_nmi);
     }
 
     fn execute_instruction(&mut self) {
@@ -1601,6 +1594,13 @@ impl State {
         }
     }
 
+    fn end_vblank(&mut self) {
+        let mut ppu = self.ppu.borrow_mut();
+        ppu.vblank_flag = false;
+        ppu.sprite_0_hit_flag = false;
+        ppu.v = ppu.t;
+    }
+
     fn draw_scanline(&mut self, output: &mut FrameOutput, y: usize) {
         let mut ppu = self.ppu.borrow_mut();
 
@@ -1610,7 +1610,7 @@ impl State {
         if (ppu.mask.render_sprites) {
             for n in 0..64 {
                 let sprite = ppu.get_sprite(n);
-                let bottom_y = sprite.y.saturating_add(ppu.ctrl.sprite_height as u8);
+                let bottom_y = sprite.y.saturating_add(ppu.sprite_height as u8);
                 if !(sprite.y..bottom_y).contains(&(y as u8)) {
                     continue;
                 }
@@ -1624,23 +1624,23 @@ impl State {
             }
         }
 
+        let mut fine_y = ppu.v >> 12;
+        let mut coarse_y = (ppu.v >> 5) & 0b11111;
+        let mut nametable_y_bit = ppu.v & 0b100000000000;
+
         for x in 0..FRAME_WIDTH {
-            let scroll_x = ppu.x_scroll as u16 + if ppu.ctrl.nametable_8_x {256} else {0};
-            let scroll_y = ppu.y_scroll as u16 + if ppu.ctrl.nametable_8_y {240} else {0};
+            let mut fine_x = ppu.x;
+            let mut coarse_x = ppu.v & 0b11111;
+            let mut nametable_x_bit = ppu.v & 0b010000000000;
 
             let mut back_sprite_color = Option::None;
             let mut bg_color = Option::None;
             let mut front_sprite_color = Option::None;
 
             if ppu.mask.render_background && (ppu.mask.left_8_background || x >= 8) {
-                let bg_x = scroll_x + (x as u16);
-                let bg_y = scroll_y + (y as u16);
-                let coarse_x = bg_x >> 3;
-                let coarse_y = bg_y >> 3;
-                let fine_x = bg_x & 7;
-                let fine_y = bg_y & 7;
-                let tile = ppu.get_tile(coarse_x, coarse_y);
-                let pattern_table = ppu.ctrl.bg_pattern_table;
+                let nametable_addr = nametable_x_bit | nametable_y_bit;
+                let tile = ppu.get_tile(coarse_x, coarse_y, nametable_addr);
+                let pattern_table = ppu.bg_pattern_table;
                 let pattern_color = ppu.get_pattern_pixel(
                     tile.id, fine_x, fine_y, false, pattern_table
                 );
@@ -1683,8 +1683,45 @@ impl State {
                 final_color &= 0x30;
             }
             output.picture[x + y * FRAME_WIDTH] = final_color;
+
+            if fine_x == 7 {
+                fine_x = 0;
+                if coarse_x == 31 {
+                    coarse_x = 0;
+                    nametable_x_bit ^= 0b010000000000;
+                } else {
+                    coarse_x += 1;
+                }
+            } else {
+                fine_x += 1;
+            }
+
+            ppu.v = (ppu.v & 0b111101111100000)
+                | nametable_x_bit
+                | coarse_x;
+            ppu.x = fine_x;
         }
-}
+
+        if fine_y == 7 {
+            fine_y = 0;
+            if coarse_y == 29 {
+                coarse_y = 0;
+                nametable_y_bit ^= 0b100000000000;
+            } else if coarse_y == 31 {
+                coarse_y = 0;
+            } else {
+                coarse_y += 1;
+            }
+        } else {
+            fine_y += 1;
+        }
+
+        // update the scroll for the next line
+        ppu.v = (ppu.t & 0b000010000011111)
+            | (fine_y << 12)
+            | nametable_y_bit
+            | (coarse_y << 5);
+    }
 
     fn run_frame(&mut self, output: &mut FrameOutput) {
         // println!("VBLANK START");
@@ -1692,8 +1729,7 @@ impl State {
         // this is an upper bound on how many instruction actually need to be run
         self.execute_instructions(20000);
 
-        self.ppu.borrow_mut().vblank_flag = false;
-        self.ppu.borrow_mut().sprite_0_hit_flag = false;
+        self.end_vblank();
 
         // println!("VBLANK END");
 
@@ -1702,9 +1738,9 @@ impl State {
         // println!("DRAW START");
 
         for y in 0..FRAME_HEIGHT {
-            self.execute_instructions(200);
-
             self.draw_scanline(output, y);
+
+            self.execute_instructions(200);
         }
 
         self.ppu.borrow_mut().vblank_flag = true;
