@@ -421,7 +421,6 @@ impl PPU {
     }
 
     fn handle_register_write(self: &mut PPU, addr: u16, val: u8) {
-        // println!("{:x}: {:b}", addr, val);
         self.io_latch = val;
         match addr % 8 {
             0x0 => {
@@ -1684,58 +1683,56 @@ impl State {
             }
             output.picture[x + y * FRAME_WIDTH] = final_color;
 
-            if fine_x == 7 {
-                fine_x = 0;
-                if coarse_x == 31 {
-                    coarse_x = 0;
-                    nametable_x_bit ^= 0b010000000000;
+            if ppu.mask.render_background || ppu.mask.render_sprites {
+                if fine_x == 7 {
+                    fine_x = 0;
+                    if coarse_x == 31 {
+                        coarse_x = 0;
+                        nametable_x_bit ^= 0b010000000000;
+                    } else {
+                        coarse_x += 1;
+                    }
                 } else {
-                    coarse_x += 1;
+                    fine_x += 1;
+                }
+
+                ppu.v = (ppu.v & 0b111101111100000)
+                    | nametable_x_bit
+                    | coarse_x;
+                ppu.x = fine_x;
+            }
+        }
+
+        if ppu.mask.render_background || ppu.mask.render_sprites {
+            if fine_y == 7 {
+                fine_y = 0;
+                if coarse_y == 29 {
+                    coarse_y = 0;
+                    nametable_y_bit ^= 0b100000000000;
+                } else if coarse_y == 31 {
+                    coarse_y = 0;
+                } else {
+                    coarse_y += 1;
                 }
             } else {
-                fine_x += 1;
+                fine_y += 1;
             }
 
-            ppu.v = (ppu.v & 0b111101111100000)
-                | nametable_x_bit
-                | coarse_x;
-            ppu.x = fine_x;
+            // update the scroll for the next line
+            ppu.v = (ppu.t & 0b000010000011111)
+                | (fine_y << 12)
+                | nametable_y_bit
+                | (coarse_y << 5);
         }
-
-        if fine_y == 7 {
-            fine_y = 0;
-            if coarse_y == 29 {
-                coarse_y = 0;
-                nametable_y_bit ^= 0b100000000000;
-            } else if coarse_y == 31 {
-                coarse_y = 0;
-            } else {
-                coarse_y += 1;
-            }
-        } else {
-            fine_y += 1;
-        }
-
-        // update the scroll for the next line
-        ppu.v = (ppu.t & 0b000010000011111)
-            | (fine_y << 12)
-            | nametable_y_bit
-            | (coarse_y << 5);
     }
 
     fn run_frame(&mut self, output: &mut FrameOutput) {
-        // println!("VBLANK START");
-
         // this is an upper bound on how many instruction actually need to be run
         self.execute_instructions(20000);
 
         self.end_vblank();
 
-        // println!("VBLANK END");
-
         self.execute_instructions(400);
-
-        // println!("DRAW START");
 
         for y in 0..FRAME_HEIGHT {
             self.draw_scanline(output, y);
