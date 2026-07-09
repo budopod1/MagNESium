@@ -485,7 +485,12 @@ impl PPU {
     fn get_palette_color(&mut self, palette_no: u8, entry_no: u8, is_sprite: bool) -> u8 {
         let addr = 0x3F00 | ((palette_no as u16) << 2) | (entry_no as u16)
             | if is_sprite {0x10} else {0};
-        self.memory.load_u8(addr)
+        let mut color = self.memory.load_u8(addr);
+        if self.mask.grayscale {
+            color & 0x30
+        } else {
+            color
+        }
     }
 
     fn get_tile(
@@ -1603,23 +1608,30 @@ impl State {
     fn draw_scanline(&mut self, output: &mut FrameOutput, y: usize) {
         let mut ppu = self.ppu.borrow_mut();
 
+        if !ppu.mask.render_sprites && !ppu.mask.render_background {
+            for x in 0..FRAME_WIDTH {
+                output.picture[x + y * FRAME_WIDTH] = ppu.get_palette_color(
+                    0, 0, false
+                );
+            }
+            return;
+        }
+
         let mut sprites: Vec<Sprite> = Vec::with_capacity(8);
         let mut sprite_0_present = false;
 
-        if (ppu.mask.render_sprites) {
-            for n in 0..64 {
-                let sprite = ppu.get_sprite(n);
-                let bottom_y = sprite.y.saturating_add(ppu.sprite_height as u8);
-                if !(sprite.y..bottom_y).contains(&(y as u8)) {
-                    continue;
-                }
-                sprites.push(sprite);
-                if n == 0 {
-                    sprite_0_present = true;
-                }
-                if sprites.len() == 8 {
-                    break;
-                }
+        for n in 0..64 {
+            let sprite = ppu.get_sprite(n);
+            let bottom_y = sprite.y.saturating_add(ppu.sprite_height as u8);
+            if !(sprite.y..bottom_y).contains(&(y as u8)) {
+                continue;
+            }
+            sprites.push(sprite);
+            if n == 0 {
+                sprite_0_present = true;
+            }
+            if sprites.len() == 8 {
+                break;
             }
         }
 
@@ -1678,52 +1690,45 @@ impl State {
                 .or(bg_color)
                 .or(back_sprite_color)
                 .unwrap_or_else(|| ppu.get_palette_color(0, 0, false));
-            if ppu.mask.grayscale {
-                final_color &= 0x30;
-            }
             output.picture[x + y * FRAME_WIDTH] = final_color;
 
-            if ppu.mask.render_background || ppu.mask.render_sprites {
-                if fine_x == 7 {
-                    fine_x = 0;
-                    if coarse_x == 31 {
-                        coarse_x = 0;
-                        nametable_x_bit ^= 0b010000000000;
-                    } else {
-                        coarse_x += 1;
-                    }
+            if fine_x == 7 {
+                fine_x = 0;
+                if coarse_x == 31 {
+                    coarse_x = 0;
+                    nametable_x_bit ^= 0b010000000000;
                 } else {
-                    fine_x += 1;
-                }
-
-                ppu.v = (ppu.v & 0b111101111100000)
-                    | nametable_x_bit
-                    | coarse_x;
-                ppu.x = fine_x;
-            }
-        }
-
-        if ppu.mask.render_background || ppu.mask.render_sprites {
-            if fine_y == 7 {
-                fine_y = 0;
-                if coarse_y == 29 {
-                    coarse_y = 0;
-                    nametable_y_bit ^= 0b100000000000;
-                } else if coarse_y == 31 {
-                    coarse_y = 0;
-                } else {
-                    coarse_y += 1;
+                    coarse_x += 1;
                 }
             } else {
-                fine_y += 1;
+                fine_x += 1;
             }
 
-            // update the scroll for the next line
-            ppu.v = (ppu.t & 0b000010000011111)
-                | (fine_y << 12)
-                | nametable_y_bit
-                | (coarse_y << 5);
+            ppu.v = (ppu.v & 0b111101111100000)
+                | nametable_x_bit
+                | coarse_x;
+            ppu.x = fine_x;
         }
+
+        if fine_y == 7 {
+            fine_y = 0;
+            if coarse_y == 29 {
+                coarse_y = 0;
+                nametable_y_bit ^= 0b100000000000;
+            } else if coarse_y == 31 {
+                coarse_y = 0;
+            } else {
+                coarse_y += 1;
+            }
+        } else {
+            fine_y += 1;
+        }
+
+        // update the scroll for the next line
+        ppu.v = (ppu.t & 0b000010000011111)
+            | (fine_y << 12)
+            | nametable_y_bit
+            | (coarse_y << 5);
     }
 
     fn run_frame(&mut self, output: &mut FrameOutput) {
