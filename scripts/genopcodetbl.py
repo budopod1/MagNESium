@@ -1,3 +1,18 @@
+# https://www.nesdev.org/wiki/Instruction_reference
+txt = """page content omitted"""
+
+cycle_table = {}
+
+is_cycle_list = False
+for line in txt.split("\n"):
+    if line.startswith("Addressing mode 	Opcode 	Bytes 	Cycles"):
+        is_cycle_list = True
+    elif not line.strip():
+        is_cycle_list = False
+    elif is_cycle_list:
+        addr_mode, opcode, byte_count, cycles, *_ = map(str.strip, line.split("\t"))
+        cycle_table[opcode[1:]] = cycles
+
 # https://www.masswerk.at/6502/6502_instruction_set.html
 txt = """	‐0	‐1	‐2	‐3	‐4	‐5	‐6	‐7	‐8	‐9	‐A	‐B	‐C	‐D	‐E	‐F
 0‐	BRK impl	ORA X,ind	---	---	---	ORA zpg	ASL zpg	---	PHP impl	ORA #	ASL A	---	---	ORA abs	ASL abs	---
@@ -16,6 +31,7 @@ C‐	CPY #	CMP X,ind	---	---	CPY zpg	CMP zpg	DEC zpg	---	INY impl	CMP #	DEX impl
 D‐	BNE rel	CMP ind,Y	---	---	---	CMP zpg,X	DEC zpg,X	---	CLD impl	CMP abs,Y	---	---	---	CMP abs,X	DEC abs,X	---
 E‐	CPX #	SBC X,ind	---	---	CPX zpg	SBC zpg	INC zpg	---	INX impl	SBC #	NOP impl	---	CPX abs	SBC abs	INC abs	---
 F‐	BEQ rel	SBC ind,Y	---	---	---	SBC zpg,X	INC zpg,X	---	SED impl	SBC abs,Y	---	---	---	SBC abs,X	INC abs,X	---"""
+
 lines = txt.split("\n")
 i = -1
 for line in lines[1:]:
@@ -41,4 +57,12 @@ for line in lines[1:]:
             "ind": "JMPIndirect",
             "zpg,Y": "ZeroPageY"
         }[addr]
-        print(f"0x{i:02x} => (Opcode::{name}, Addressing::{addr_name}),")
+        i_hex = f"{i:02X}"
+        cycles = cycle_table[i_hex]
+        cross_penalty = "false"
+        if "if branch taken" in cycles:
+            cycles = cycles.split(" ")[0]
+        elif "if page crossed" in cycles:
+            cycles = cycles.split(" ")[0]
+            cross_penalty = "true"
+        print(f"0x{i_hex} => Opinfo::new(Opcode::{name}, Addressing::{addr_name}, {cycles}),")

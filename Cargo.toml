@@ -3,6 +3,9 @@ name = "q6502"
 version = "0.1.0"
 edition = "2021"
 
+# [profile.release]
+# debug = "line-tables-only"
+
 [features]
 default = []
 instr_log = []

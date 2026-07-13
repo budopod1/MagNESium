@@ -1,4 +1,4 @@
-use std::{cell::RefCell, fmt, fs, io, path::Path, rc::Rc};
+use std::{cell::RefCell, fmt::{self, write}, fs, io, mem, ops::Add, path::Path, rc::Rc, time::Duration};
 
 enum NametableMirroring {
     Horizontal,
@@ -58,6 +58,17 @@ struct Sprite {
     x: u8,
 }
 
+struct EvaluatedSprites {
+    sprites: Vec<Sprite>,
+    sprite_0_present: bool
+}
+
+impl EvaluatedSprites {
+    fn empty() -> EvaluatedSprites {
+        EvaluatedSprites {sprites: vec![], sprite_0_present: false}
+    }
+}
+
 struct PPU {
     io_latch: u8,
     mask: PPUMask,
@@ -73,12 +84,14 @@ struct PPU {
     x: u8,
     w: bool,
 
+    sprite_overflow_flag: bool,
     sprite_0_hit_flag: bool,
     vblank_flag: bool,
 
     oam: [u8; 256],
     oam_addr: u8,
     oam_dma_request: Option<u8>,
+    next_sprites: EvaluatedSprites,
 
     memory: PPUMemMap,
     read_buffer: u8,
@@ -145,14 +158,15 @@ enum InterruptType {
     BRK,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone)]
 struct Instruction {
     opcode: Opcode,
     operand: Operand,
+    // the minimum number of cycles for this opcode/addressing combination
+    cycles: u64,
 }
 
 #[cfg(feature = "instr_log")]
-#[derive(Debug)]
 struct InstrLogItem {
     instruction: Instruction,
     addr: u16,
@@ -161,6 +175,7 @@ struct InstrLogItem {
 struct CPU {
     registers: Registers,
     memory: CPUMemMap,
+    cycles: u64,
     last_nmi: bool,
     #[cfg(feature = "instr_log")]
     instr_log: Vec<InstrLogItem>,
@@ -202,6 +217,9 @@ pub struct State {
     cpu: CPU,
     ppu: Rc<RefCell<PPU>>,
     controllers: Rc<RefCell<Controllers>>,
+    scanline: usize,
+    master_cycles: u64,
+    frame_count: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -234,7 +252,7 @@ enum Operand {
     ZeroPageY {base: u8},
     Relative {offset: i8},
     IndexedIndirectX {base: u8},
-    IndirectIndexedY {addr: u8},
+    IndirectIndexedY {src: u8},
     JMPIndirect {ptr: u16},
 }
 
@@ -243,7 +261,7 @@ enum ResolvedOperand {
     None,
     Accumulator,
     Immediate {value: u8},
-    Pointer {addr: u16},
+    Pointer {addr: u16, page_cross: bool},
     Relative {offset: i8},
     JMPIndirect {ptr: u16},
 }
@@ -308,6 +326,12 @@ enum Opcode {
     SED,
 }
 
+struct Opinfo {
+    opcode: Opcode,
+    addressing: Addressing,
+    cycles: u64,
+}
+
 impl CartridgeInfo {
     pub fn load(path: &Path) -> io::Result<CartridgeInfo> {
         let contents = fs::read(path)?;
@@ -321,9 +345,11 @@ impl CartridgeInfo {
         let chr_rom_size = (contents[5] as usize) * 0x2000;
         let flags6 = contents[6];
         let flags7 = contents[7];
-
-        if chr_rom_size == 0 {
-            return Err(io::Error::other("CHR RAM is not supported"));
+        
+        let mapper = (flags6 >> 4) | (flags7 & 0xF0);
+        if mapper != 0 {
+            let msg = format!("Mapper {} is not supported", mapper);
+            return Err(io::Error::other(msg));
         }
 
         let nametable_mirroring = if (flags6 & 1) == 0
@@ -336,11 +362,6 @@ impl CartridgeInfo {
 
         if (flags7 & 0b11) != 0 {
             return Err(io::Error::other("Unsuppported options requested in flags 7"));
-        }
-        
-        let mapper = (flags6 >> 4) | (flags7 & 0xF0);
-        if mapper != 0 {
-            return Err(io::Error::other("Only mapper zero is supported"));
         }
 
         let expected_len = 16 + prg_rom_size + chr_rom_size;
@@ -402,7 +423,7 @@ impl PPU {
             0x2 => {
                 self.w = false;
                 let result = (self.io_latch & 0b11111)
-                    // sprite overflow flag would go here
+                    | if self.sprite_overflow_flag {0x20} else {0}
                     | if self.sprite_0_hit_flag {0x40} else {0}
                     | if self.vblank_flag {0x80} else {0};
                 self.vblank_flag = false;
@@ -534,7 +555,7 @@ impl PPU {
             tile_idx &= !1;
         }
         Sprite {
-            y: self.oam[oam_base].saturating_add(1),
+            y: self.oam[oam_base],
             tile_idx,
             pattern_table,
             palette: attrs & 3,
@@ -551,7 +572,7 @@ impl PPU {
             return None;
         }
         let fine_x = x_off as u8;
-        let y_off = y - (sprite.y as usize);
+        let y_off = y - 1 - (sprite.y as usize);
         // y has already been checked for range
         let mut fine_y = y_off as u16;
         if sprite.flip_y {
@@ -563,6 +584,29 @@ impl PPU {
             sprite.tile_idx, fine_x, fine_y,
             sprite.flip_x, pattern_table
         ))
+    }
+
+    fn evaluate_sprites(&mut self, y: usize) -> EvaluatedSprites {
+        let mut sprites: Vec<Sprite> = Vec::with_capacity(8);
+        let mut sprite_0_present = false;
+
+        for n in 0..64 {
+            let sprite = self.get_sprite(n);
+            let bottom_y = sprite.y.saturating_add(self.sprite_height as u8);
+            if !(sprite.y..bottom_y).contains(&(y as u8)) {
+                continue;
+            }
+            if sprites.len() == 8 {
+                self.sprite_overflow_flag = true;
+                break;
+            }
+            sprites.push(sprite);
+            if n == 0 {
+                sprite_0_present = true;
+            }
+        }
+
+        EvaluatedSprites {sprites, sprite_0_present}
     }
 }
 
@@ -611,12 +655,12 @@ impl Flags {
 
 impl fmt::Display for Registers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "A: 0x{:0>2x}", self.a)?;
-        writeln!(f, "X: 0x{:0>2x}", self.x)?;
-        writeln!(f, "Y: 0x{:0>2x}", self.y)?;
+        writeln!(f, "A: 0x{:0>2X}", self.a)?;
+        writeln!(f, "X: 0x{:0>2X}", self.x)?;
+        writeln!(f, "Y: 0x{:0>2X}", self.y)?;
         writeln!(f, "P: {}", self.p)?;
-        writeln!(f, "S: 0x{:0>2x}", self.s)?;
-        writeln!(f, "PC: 0x{:0>4x}", self.pc)?;
+        writeln!(f, "S: 0x{:0>2X}", self.s)?;
+        writeln!(f, "PC: 0x{:0>4X}", self.pc)?;
         Ok(())
     }
 }
@@ -748,7 +792,7 @@ impl MemDev {
             MemDev::PaletteRAM { bytes }
                 => bytes[map_palette_addr(addr)],
             MemDev::Log => {
-                println!("read {addr:0>4x}");
+                println!("read {addr:0>4X}");
                 0
             }
         }
@@ -764,7 +808,7 @@ impl MemDev {
                 => dev.write(addr, val),
             MemDev::PaletteRAM { bytes }
                 => bytes[map_palette_addr(addr)] = val,
-            MemDev::Log => println!("write {val:0>2x} to {addr:0>4x}"),
+            MemDev::Log => println!("write {val:0>2X} to {addr:0>4X}"),
             _ => ()
         }
     }
@@ -823,11 +867,11 @@ impl<const N: usize> MemMap<N> {
                 if i != start {
                     print!("\n");
                 }
-                print!("{i:0>4x}:");
+                print!("{i:0>4X}:");
             }
             if i >= from && i <= to {
                 let byte = self._load_u8(i as u16);
-                print!(" {byte:0>2x}");
+                print!(" {byte:0>2X}");
             } else {
                 print!("   ");
             }
@@ -882,165 +926,229 @@ impl Addressing {
     }
 }
 
-fn decode_opcode(h: u8) -> (Opcode, Addressing) {
+impl fmt::Display for Opcode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl fmt::Display for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Operand::None => write!(f, ""),
+            Operand::Accumulator => write!(f, "A"),
+            Operand::Immediate { value } => write!(f, "#${value:0>2X}"),
+            Operand::Absolute { addr } => write!(f, "${addr:0>4X}"),
+            Operand::AbsoluteX { base } => write!(f, "${base:0>4X},X"),
+            Operand::AbsoluteY { base } => write!(f, "${base:0>4X},Y"),
+            Operand::ZeroPage { addr } => write!(f, "${addr:0>2X}"),
+            Operand::ZeroPageX { base } => write!(f, "${base:0>2X},X"),
+            Operand::ZeroPageY { base } => write!(f, "${base:0>2X},Y"),
+            Operand::JMPIndirect { ptr } => write!(f, "(${ptr:0>4X})"),
+            Operand::IndirectIndexedY { src } => write!(f, "(${src:0>2X}),Y"),
+            Operand::Relative { offset } => write!(f, "REL={offset}"),
+            _ => write!(f, "{:?}", self)
+        }
+    }
+}
+
+impl fmt::Display for Instruction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.opcode, self.operand)
+    }
+}
+
+#[cfg(feature = "instr_log")]
+impl fmt::Debug for InstrLogItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at {:0>4X}", self.instruction, self.addr)
+    }
+}
+
+impl Opinfo {
+    fn new(opcode: Opcode, addressing: Addressing, cycles: u64) -> Opinfo {
+        Opinfo { opcode, addressing, cycles }
+    }
+}
+
+fn opcode_has_cross_penalty(opcode: Opcode) -> bool {
+    match opcode {
+        Opcode::ADC => true,
+        Opcode::AND => true,
+        Opcode::CMP => true,
+        Opcode::EOR => true,
+        Opcode::LDA => true,
+        Opcode::LDX => true,
+        Opcode::LDY => true,
+        Opcode::ORA => true,
+        Opcode::SBC => true,
+        _ => false
+    }
+}
+
+fn decode_opcode(h: u8) -> Opinfo {
     match h {
-        0x00 => (Opcode::BRK, Addressing::Implied),
-        0x01 => (Opcode::ORA, Addressing::IndexedIndirectX),
-        0x05 => (Opcode::ORA, Addressing::ZeroPage),
-        0x06 => (Opcode::ASL, Addressing::ZeroPage),
-        0x08 => (Opcode::PHP, Addressing::Implied),
-        0x09 => (Opcode::ORA, Addressing::Immediate),
-        0x0a => (Opcode::ASL, Addressing::Accumulator),
-        0x0d => (Opcode::ORA, Addressing::Absolute),
-        0x0e => (Opcode::ASL, Addressing::Absolute),
-        0x10 => (Opcode::BPL, Addressing::Relative),
-        0x11 => (Opcode::ORA, Addressing::IndirectIndexedY),
-        0x15 => (Opcode::ORA, Addressing::ZeroPageX),
-        0x16 => (Opcode::ASL, Addressing::ZeroPageX),
-        0x18 => (Opcode::CLC, Addressing::Implied),
-        0x19 => (Opcode::ORA, Addressing::AbsoluteY),
-        0x1d => (Opcode::ORA, Addressing::AbsoluteX),
-        0x1e => (Opcode::ASL, Addressing::AbsoluteX),
-        0x20 => (Opcode::JSR, Addressing::Absolute),
-        0x21 => (Opcode::AND, Addressing::IndexedIndirectX),
-        0x24 => (Opcode::BIT, Addressing::ZeroPage),
-        0x25 => (Opcode::AND, Addressing::ZeroPage),
-        0x26 => (Opcode::ROL, Addressing::ZeroPage),
-        0x28 => (Opcode::PLP, Addressing::Implied),
-        0x29 => (Opcode::AND, Addressing::Immediate),
-        0x2a => (Opcode::ROL, Addressing::Accumulator),
-        0x2c => (Opcode::BIT, Addressing::Absolute),
-        0x2d => (Opcode::AND, Addressing::Absolute),
-        0x2e => (Opcode::ROL, Addressing::Absolute),
-        0x30 => (Opcode::BMI, Addressing::Relative),
-        0x31 => (Opcode::AND, Addressing::IndirectIndexedY),
-        0x35 => (Opcode::AND, Addressing::ZeroPageX),
-        0x36 => (Opcode::ROL, Addressing::ZeroPageX),
-        0x38 => (Opcode::SEC, Addressing::Implied),
-        0x39 => (Opcode::AND, Addressing::AbsoluteY),
-        0x3d => (Opcode::AND, Addressing::AbsoluteX),
-        0x3e => (Opcode::ROL, Addressing::AbsoluteX),
-        0x40 => (Opcode::RTI, Addressing::Implied),
-        0x41 => (Opcode::EOR, Addressing::IndexedIndirectX),
-        0x45 => (Opcode::EOR, Addressing::ZeroPage),
-        0x46 => (Opcode::LSR, Addressing::ZeroPage),
-        0x48 => (Opcode::PHA, Addressing::Implied),
-        0x49 => (Opcode::EOR, Addressing::Immediate),
-        0x4a => (Opcode::LSR, Addressing::Accumulator),
-        0x4c => (Opcode::JMP, Addressing::Absolute),
-        0x4d => (Opcode::EOR, Addressing::Absolute),
-        0x4e => (Opcode::LSR, Addressing::Absolute),
-        0x50 => (Opcode::BVC, Addressing::Relative),
-        0x51 => (Opcode::EOR, Addressing::IndirectIndexedY),
-        0x55 => (Opcode::EOR, Addressing::ZeroPageX),
-        0x56 => (Opcode::LSR, Addressing::ZeroPageX),
-        0x58 => (Opcode::CLI, Addressing::Implied),
-        0x59 => (Opcode::EOR, Addressing::AbsoluteY),
-        0x5d => (Opcode::EOR, Addressing::AbsoluteX),
-        0x5e => (Opcode::LSR, Addressing::AbsoluteX),
-        0x60 => (Opcode::RTS, Addressing::Implied),
-        0x61 => (Opcode::ADC, Addressing::IndexedIndirectX),
-        0x65 => (Opcode::ADC, Addressing::ZeroPage),
-        0x66 => (Opcode::ROR, Addressing::ZeroPage),
-        0x68 => (Opcode::PLA, Addressing::Implied),
-        0x69 => (Opcode::ADC, Addressing::Immediate),
-        0x6a => (Opcode::ROR, Addressing::Accumulator),
-        0x6c => (Opcode::JMP, Addressing::JMPIndirect),
-        0x6d => (Opcode::ADC, Addressing::Absolute),
-        0x6e => (Opcode::ROR, Addressing::Absolute),
-        0x70 => (Opcode::BVS, Addressing::Relative),
-        0x71 => (Opcode::ADC, Addressing::IndirectIndexedY),
-        0x75 => (Opcode::ADC, Addressing::ZeroPageX),
-        0x76 => (Opcode::ROR, Addressing::ZeroPageX),
-        0x78 => (Opcode::SEI, Addressing::Implied),
-        0x79 => (Opcode::ADC, Addressing::AbsoluteY),
-        0x7d => (Opcode::ADC, Addressing::AbsoluteX),
-        0x7e => (Opcode::ROR, Addressing::AbsoluteX),
-        0x81 => (Opcode::STA, Addressing::IndexedIndirectX),
-        0x84 => (Opcode::STY, Addressing::ZeroPage),
-        0x85 => (Opcode::STA, Addressing::ZeroPage),
-        0x86 => (Opcode::STX, Addressing::ZeroPage),
-        0x88 => (Opcode::DEY, Addressing::Implied),
-        0x8a => (Opcode::TXA, Addressing::Implied),
-        0x8c => (Opcode::STY, Addressing::Absolute),
-        0x8d => (Opcode::STA, Addressing::Absolute),
-        0x8e => (Opcode::STX, Addressing::Absolute),
-        0x90 => (Opcode::BCC, Addressing::Relative),
-        0x91 => (Opcode::STA, Addressing::IndirectIndexedY),
-        0x94 => (Opcode::STY, Addressing::ZeroPageX),
-        0x95 => (Opcode::STA, Addressing::ZeroPageX),
-        0x96 => (Opcode::STX, Addressing::ZeroPageY),
-        0x98 => (Opcode::TYA, Addressing::Implied),
-        0x99 => (Opcode::STA, Addressing::AbsoluteY),
-        0x9a => (Opcode::TXS, Addressing::Implied),
-        0x9d => (Opcode::STA, Addressing::AbsoluteX),
-        0xa0 => (Opcode::LDY, Addressing::Immediate),
-        0xa1 => (Opcode::LDA, Addressing::IndexedIndirectX),
-        0xa2 => (Opcode::LDX, Addressing::Immediate),
-        0xa4 => (Opcode::LDY, Addressing::ZeroPage),
-        0xa5 => (Opcode::LDA, Addressing::ZeroPage),
-        0xa6 => (Opcode::LDX, Addressing::ZeroPage),
-        0xa8 => (Opcode::TAY, Addressing::Implied),
-        0xa9 => (Opcode::LDA, Addressing::Immediate),
-        0xaa => (Opcode::TAX, Addressing::Implied),
-        0xac => (Opcode::LDY, Addressing::Absolute),
-        0xad => (Opcode::LDA, Addressing::Absolute),
-        0xae => (Opcode::LDX, Addressing::Absolute),
-        0xb0 => (Opcode::BCS, Addressing::Relative),
-        0xb1 => (Opcode::LDA, Addressing::IndirectIndexedY),
-        0xb4 => (Opcode::LDY, Addressing::ZeroPageX),
-        0xb5 => (Opcode::LDA, Addressing::ZeroPageX),
-        0xb6 => (Opcode::LDX, Addressing::ZeroPageY),
-        0xb8 => (Opcode::CLV, Addressing::Implied),
-        0xb9 => (Opcode::LDA, Addressing::AbsoluteY),
-        0xba => (Opcode::TSX, Addressing::Implied),
-        0xbc => (Opcode::LDY, Addressing::AbsoluteX),
-        0xbd => (Opcode::LDA, Addressing::AbsoluteX),
-        0xbe => (Opcode::LDX, Addressing::AbsoluteY),
-        0xc0 => (Opcode::CPY, Addressing::Immediate),
-        0xc1 => (Opcode::CMP, Addressing::IndexedIndirectX),
-        0xc4 => (Opcode::CPY, Addressing::ZeroPage),
-        0xc5 => (Opcode::CMP, Addressing::ZeroPage),
-        0xc6 => (Opcode::DEC, Addressing::ZeroPage),
-        0xc8 => (Opcode::INY, Addressing::Implied),
-        0xc9 => (Opcode::CMP, Addressing::Immediate),
-        0xca => (Opcode::DEX, Addressing::Implied),
-        0xcc => (Opcode::CPY, Addressing::Absolute),
-        0xcd => (Opcode::CMP, Addressing::Absolute),
-        0xce => (Opcode::DEC, Addressing::Absolute),
-        0xd0 => (Opcode::BNE, Addressing::Relative),
-        0xd1 => (Opcode::CMP, Addressing::IndirectIndexedY),
-        0xd5 => (Opcode::CMP, Addressing::ZeroPageX),
-        0xd6 => (Opcode::DEC, Addressing::ZeroPageX),
-        0xd8 => (Opcode::CLD, Addressing::Implied),
-        0xd9 => (Opcode::CMP, Addressing::AbsoluteY),
-        0xdd => (Opcode::CMP, Addressing::AbsoluteX),
-        0xde => (Opcode::DEC, Addressing::AbsoluteX),
-        0xe0 => (Opcode::CPX, Addressing::Immediate),
-        0xe1 => (Opcode::SBC, Addressing::IndexedIndirectX),
-        0xe4 => (Opcode::CPX, Addressing::ZeroPage),
-        0xe5 => (Opcode::SBC, Addressing::ZeroPage),
-        0xe6 => (Opcode::INC, Addressing::ZeroPage),
-        0xe8 => (Opcode::INX, Addressing::Implied),
-        0xe9 => (Opcode::SBC, Addressing::Immediate),
-        0xea => (Opcode::NOP, Addressing::Implied),
-        0xec => (Opcode::CPX, Addressing::Absolute),
-        0xed => (Opcode::SBC, Addressing::Absolute),
-        0xee => (Opcode::INC, Addressing::Absolute),
-        0xf0 => (Opcode::BEQ, Addressing::Relative),
-        0xf1 => (Opcode::SBC, Addressing::IndirectIndexedY),
-        0xf5 => (Opcode::SBC, Addressing::ZeroPageX),
-        0xf6 => (Opcode::INC, Addressing::ZeroPageX),
-        0xf8 => (Opcode::SED, Addressing::Implied),
-        0xf9 => (Opcode::SBC, Addressing::AbsoluteY),
-        0xfd => (Opcode::SBC, Addressing::AbsoluteX),
-        0xfe => (Opcode::INC, Addressing::AbsoluteX),
+        0x00 => Opinfo::new(Opcode::BRK, Addressing::Implied, 7),
+        0x01 => Opinfo::new(Opcode::ORA, Addressing::IndexedIndirectX, 6),
+        0x05 => Opinfo::new(Opcode::ORA, Addressing::ZeroPage, 3),
+        0x06 => Opinfo::new(Opcode::ASL, Addressing::ZeroPage, 5),
+        0x08 => Opinfo::new(Opcode::PHP, Addressing::Implied, 3),
+        0x09 => Opinfo::new(Opcode::ORA, Addressing::Immediate, 2),
+        0x0A => Opinfo::new(Opcode::ASL, Addressing::Accumulator, 2),
+        0x0D => Opinfo::new(Opcode::ORA, Addressing::Absolute, 4),
+        0x0E => Opinfo::new(Opcode::ASL, Addressing::Absolute, 6),
+        0x10 => Opinfo::new(Opcode::BPL, Addressing::Relative, 2),
+        0x11 => Opinfo::new(Opcode::ORA, Addressing::IndirectIndexedY, 5),
+        0x15 => Opinfo::new(Opcode::ORA, Addressing::ZeroPageX, 4),
+        0x16 => Opinfo::new(Opcode::ASL, Addressing::ZeroPageX, 6),
+        0x18 => Opinfo::new(Opcode::CLC, Addressing::Implied, 2),
+        0x19 => Opinfo::new(Opcode::ORA, Addressing::AbsoluteY, 4),
+        0x1D => Opinfo::new(Opcode::ORA, Addressing::AbsoluteX, 4),
+        0x1E => Opinfo::new(Opcode::ASL, Addressing::AbsoluteX, 7),
+        0x20 => Opinfo::new(Opcode::JSR, Addressing::Absolute, 6),
+        0x21 => Opinfo::new(Opcode::AND, Addressing::IndexedIndirectX, 6),
+        0x24 => Opinfo::new(Opcode::BIT, Addressing::ZeroPage, 3),
+        0x25 => Opinfo::new(Opcode::AND, Addressing::ZeroPage, 3),
+        0x26 => Opinfo::new(Opcode::ROL, Addressing::ZeroPage, 5),
+        0x28 => Opinfo::new(Opcode::PLP, Addressing::Implied, 4),
+        0x29 => Opinfo::new(Opcode::AND, Addressing::Immediate, 2),
+        0x2A => Opinfo::new(Opcode::ROL, Addressing::Accumulator, 2),
+        0x2C => Opinfo::new(Opcode::BIT, Addressing::Absolute, 4),
+        0x2D => Opinfo::new(Opcode::AND, Addressing::Absolute, 4),
+        0x2E => Opinfo::new(Opcode::ROL, Addressing::Absolute, 6),
+        0x30 => Opinfo::new(Opcode::BMI, Addressing::Relative, 2),
+        0x31 => Opinfo::new(Opcode::AND, Addressing::IndirectIndexedY, 5),
+        0x35 => Opinfo::new(Opcode::AND, Addressing::ZeroPageX, 4),
+        0x36 => Opinfo::new(Opcode::ROL, Addressing::ZeroPageX, 6),
+        0x38 => Opinfo::new(Opcode::SEC, Addressing::Implied, 2),
+        0x39 => Opinfo::new(Opcode::AND, Addressing::AbsoluteY, 4),
+        0x3D => Opinfo::new(Opcode::AND, Addressing::AbsoluteX, 4),
+        0x3E => Opinfo::new(Opcode::ROL, Addressing::AbsoluteX, 7),
+        0x40 => Opinfo::new(Opcode::RTI, Addressing::Implied, 6),
+        0x41 => Opinfo::new(Opcode::EOR, Addressing::IndexedIndirectX, 6),
+        0x45 => Opinfo::new(Opcode::EOR, Addressing::ZeroPage, 3),
+        0x46 => Opinfo::new(Opcode::LSR, Addressing::ZeroPage, 5),
+        0x48 => Opinfo::new(Opcode::PHA, Addressing::Implied, 3),
+        0x49 => Opinfo::new(Opcode::EOR, Addressing::Immediate, 2),
+        0x4A => Opinfo::new(Opcode::LSR, Addressing::Accumulator, 2),
+        0x4C => Opinfo::new(Opcode::JMP, Addressing::Absolute, 3),
+        0x4D => Opinfo::new(Opcode::EOR, Addressing::Absolute, 4),
+        0x4E => Opinfo::new(Opcode::LSR, Addressing::Absolute, 6),
+        0x50 => Opinfo::new(Opcode::BVC, Addressing::Relative, 2),
+        0x51 => Opinfo::new(Opcode::EOR, Addressing::IndirectIndexedY, 5),
+        0x55 => Opinfo::new(Opcode::EOR, Addressing::ZeroPageX, 4),
+        0x56 => Opinfo::new(Opcode::LSR, Addressing::ZeroPageX, 6),
+        0x58 => Opinfo::new(Opcode::CLI, Addressing::Implied, 2),
+        0x59 => Opinfo::new(Opcode::EOR, Addressing::AbsoluteY, 4),
+        0x5D => Opinfo::new(Opcode::EOR, Addressing::AbsoluteX, 4),
+        0x5E => Opinfo::new(Opcode::LSR, Addressing::AbsoluteX, 7),
+        0x60 => Opinfo::new(Opcode::RTS, Addressing::Implied, 6),
+        0x61 => Opinfo::new(Opcode::ADC, Addressing::IndexedIndirectX, 6),
+        0x65 => Opinfo::new(Opcode::ADC, Addressing::ZeroPage, 3),
+        0x66 => Opinfo::new(Opcode::ROR, Addressing::ZeroPage, 5),
+        0x68 => Opinfo::new(Opcode::PLA, Addressing::Implied, 4),
+        0x69 => Opinfo::new(Opcode::ADC, Addressing::Immediate, 2),
+        0x6A => Opinfo::new(Opcode::ROR, Addressing::Accumulator, 2),
+        0x6C => Opinfo::new(Opcode::JMP, Addressing::JMPIndirect, 5),
+        0x6D => Opinfo::new(Opcode::ADC, Addressing::Absolute, 4),
+        0x6E => Opinfo::new(Opcode::ROR, Addressing::Absolute, 6),
+        0x70 => Opinfo::new(Opcode::BVS, Addressing::Relative, 2),
+        0x71 => Opinfo::new(Opcode::ADC, Addressing::IndirectIndexedY, 5),
+        0x75 => Opinfo::new(Opcode::ADC, Addressing::ZeroPageX, 4),
+        0x76 => Opinfo::new(Opcode::ROR, Addressing::ZeroPageX, 6),
+        0x78 => Opinfo::new(Opcode::SEI, Addressing::Implied, 2),
+        0x79 => Opinfo::new(Opcode::ADC, Addressing::AbsoluteY, 4),
+        0x7D => Opinfo::new(Opcode::ADC, Addressing::AbsoluteX, 4),
+        0x7E => Opinfo::new(Opcode::ROR, Addressing::AbsoluteX, 7),
+        0x81 => Opinfo::new(Opcode::STA, Addressing::IndexedIndirectX, 6),
+        0x84 => Opinfo::new(Opcode::STY, Addressing::ZeroPage, 3),
+        0x85 => Opinfo::new(Opcode::STA, Addressing::ZeroPage, 3),
+        0x86 => Opinfo::new(Opcode::STX, Addressing::ZeroPage, 3),
+        0x88 => Opinfo::new(Opcode::DEY, Addressing::Implied, 2),
+        0x8A => Opinfo::new(Opcode::TXA, Addressing::Implied, 2),
+        0x8C => Opinfo::new(Opcode::STY, Addressing::Absolute, 4),
+        0x8D => Opinfo::new(Opcode::STA, Addressing::Absolute, 4),
+        0x8E => Opinfo::new(Opcode::STX, Addressing::Absolute, 4),
+        0x90 => Opinfo::new(Opcode::BCC, Addressing::Relative, 2),
+        0x91 => Opinfo::new(Opcode::STA, Addressing::IndirectIndexedY, 6),
+        0x94 => Opinfo::new(Opcode::STY, Addressing::ZeroPageX, 4),
+        0x95 => Opinfo::new(Opcode::STA, Addressing::ZeroPageX, 4),
+        0x96 => Opinfo::new(Opcode::STX, Addressing::ZeroPageY, 4),
+        0x98 => Opinfo::new(Opcode::TYA, Addressing::Implied, 2),
+        0x99 => Opinfo::new(Opcode::STA, Addressing::AbsoluteY, 5),
+        0x9A => Opinfo::new(Opcode::TXS, Addressing::Implied, 2),
+        0x9D => Opinfo::new(Opcode::STA, Addressing::AbsoluteX, 5),
+        0xA0 => Opinfo::new(Opcode::LDY, Addressing::Immediate, 2),
+        0xA1 => Opinfo::new(Opcode::LDA, Addressing::IndexedIndirectX, 6),
+        0xA2 => Opinfo::new(Opcode::LDX, Addressing::Immediate, 2),
+        0xA4 => Opinfo::new(Opcode::LDY, Addressing::ZeroPage, 3),
+        0xA5 => Opinfo::new(Opcode::LDA, Addressing::ZeroPage, 3),
+        0xA6 => Opinfo::new(Opcode::LDX, Addressing::ZeroPage, 3),
+        0xA8 => Opinfo::new(Opcode::TAY, Addressing::Implied, 2),
+        0xA9 => Opinfo::new(Opcode::LDA, Addressing::Immediate, 2),
+        0xAA => Opinfo::new(Opcode::TAX, Addressing::Implied, 2),
+        0xAC => Opinfo::new(Opcode::LDY, Addressing::Absolute, 4),
+        0xAD => Opinfo::new(Opcode::LDA, Addressing::Absolute, 4),
+        0xAE => Opinfo::new(Opcode::LDX, Addressing::Absolute, 4),
+        0xB0 => Opinfo::new(Opcode::BCS, Addressing::Relative, 2),
+        0xB1 => Opinfo::new(Opcode::LDA, Addressing::IndirectIndexedY, 5),
+        0xB4 => Opinfo::new(Opcode::LDY, Addressing::ZeroPageX, 4),
+        0xB5 => Opinfo::new(Opcode::LDA, Addressing::ZeroPageX, 4),
+        0xB6 => Opinfo::new(Opcode::LDX, Addressing::ZeroPageY, 4),
+        0xB8 => Opinfo::new(Opcode::CLV, Addressing::Implied, 2),
+        0xB9 => Opinfo::new(Opcode::LDA, Addressing::AbsoluteY, 4),
+        0xBA => Opinfo::new(Opcode::TSX, Addressing::Implied, 2),
+        0xBC => Opinfo::new(Opcode::LDY, Addressing::AbsoluteX, 4),
+        0xBD => Opinfo::new(Opcode::LDA, Addressing::AbsoluteX, 4),
+        0xBE => Opinfo::new(Opcode::LDX, Addressing::AbsoluteY, 4),
+        0xC0 => Opinfo::new(Opcode::CPY, Addressing::Immediate, 2),
+        0xC1 => Opinfo::new(Opcode::CMP, Addressing::IndexedIndirectX, 6),
+        0xC4 => Opinfo::new(Opcode::CPY, Addressing::ZeroPage, 3),
+        0xC5 => Opinfo::new(Opcode::CMP, Addressing::ZeroPage, 3),
+        0xC6 => Opinfo::new(Opcode::DEC, Addressing::ZeroPage, 5),
+        0xC8 => Opinfo::new(Opcode::INY, Addressing::Implied, 2),
+        0xC9 => Opinfo::new(Opcode::CMP, Addressing::Immediate, 2),
+        0xCA => Opinfo::new(Opcode::DEX, Addressing::Implied, 2),
+        0xCC => Opinfo::new(Opcode::CPY, Addressing::Absolute, 4),
+        0xCD => Opinfo::new(Opcode::CMP, Addressing::Absolute, 4),
+        0xCE => Opinfo::new(Opcode::DEC, Addressing::Absolute, 6),
+        0xD0 => Opinfo::new(Opcode::BNE, Addressing::Relative, 2),
+        0xD1 => Opinfo::new(Opcode::CMP, Addressing::IndirectIndexedY, 5),
+        0xD5 => Opinfo::new(Opcode::CMP, Addressing::ZeroPageX, 4),
+        0xD6 => Opinfo::new(Opcode::DEC, Addressing::ZeroPageX, 6),
+        0xD8 => Opinfo::new(Opcode::CLD, Addressing::Implied, 2),
+        0xD9 => Opinfo::new(Opcode::CMP, Addressing::AbsoluteY, 4),
+        0xDD => Opinfo::new(Opcode::CMP, Addressing::AbsoluteX, 4),
+        0xDE => Opinfo::new(Opcode::DEC, Addressing::AbsoluteX, 7),
+        0xE0 => Opinfo::new(Opcode::CPX, Addressing::Immediate, 2),
+        0xE1 => Opinfo::new(Opcode::SBC, Addressing::IndexedIndirectX, 6),
+        0xE4 => Opinfo::new(Opcode::CPX, Addressing::ZeroPage, 3),
+        0xE5 => Opinfo::new(Opcode::SBC, Addressing::ZeroPage, 3),
+        0xE6 => Opinfo::new(Opcode::INC, Addressing::ZeroPage, 5),
+        0xE8 => Opinfo::new(Opcode::INX, Addressing::Implied, 2),
+        0xE9 => Opinfo::new(Opcode::SBC, Addressing::Immediate, 2),
+        0xEA => Opinfo::new(Opcode::NOP, Addressing::Implied, 2),
+        0xEC => Opinfo::new(Opcode::CPX, Addressing::Absolute, 4),
+        0xED => Opinfo::new(Opcode::SBC, Addressing::Absolute, 4),
+        0xEE => Opinfo::new(Opcode::INC, Addressing::Absolute, 6),
+        0xF0 => Opinfo::new(Opcode::BEQ, Addressing::Relative, 2),
+        0xF1 => Opinfo::new(Opcode::SBC, Addressing::IndirectIndexedY, 5),
+        0xF5 => Opinfo::new(Opcode::SBC, Addressing::ZeroPageX, 4),
+        0xF6 => Opinfo::new(Opcode::INC, Addressing::ZeroPageX, 6),
+        0xF8 => Opinfo::new(Opcode::SED, Addressing::Implied, 2),
+        0xF9 => Opinfo::new(Opcode::SBC, Addressing::AbsoluteY, 4),
+        0xFD => Opinfo::new(Opcode::SBC, Addressing::AbsoluteX, 4),
+        0xFE => Opinfo::new(Opcode::INC, Addressing::AbsoluteX, 7),
         // _ => panic!("Invalid opcode {h}")
         _ => {
             println!("Ignoring invalid opcode {h}");
-            (Opcode::NOP, Addressing::Implied)
+            Opinfo::new(Opcode::NOP, Addressing::Implied, 2)
         }
     }
+}
+
+fn is_page_cross(a: u16, b: u16) -> bool {
+    ((a ^ b) >> 8) != 0
 }
 
 impl CPU {
@@ -1063,7 +1171,7 @@ impl CPU {
             Addressing::ZeroPageY => Operand::ZeroPageY {base: val_u8},
             Addressing::Relative => Operand::Relative {offset: val_u8 as i8},
             Addressing::IndexedIndirectX => Operand::IndexedIndirectX {base: val_u8},
-            Addressing::IndirectIndexedY => Operand::IndirectIndexedY {addr: val_u8},
+            Addressing::IndirectIndexedY => Operand::IndirectIndexedY {src: val_u8},
             Addressing::JMPIndirect => Operand::JMPIndirect {ptr: val_u16},
         }
     }
@@ -1071,10 +1179,10 @@ impl CPU {
     fn decode_instruction(self: &mut CPU) -> Instruction {
         let opcode_num = self.memory.load_u8(self.registers.pc);
         self.registers.pc = self.registers.pc.wrapping_add(1);
-        let (opcode, addressing) = decode_opcode(opcode_num);
-        let operand = self.decode_operand(addressing);
-        self.registers.pc = self.registers.pc.wrapping_add(addressing.get_size());
-        Instruction {opcode, operand}
+        let opinfo = decode_opcode(opcode_num);
+        let operand = self.decode_operand(opinfo.addressing);
+        self.registers.pc = self.registers.pc.wrapping_add(opinfo.addressing.get_size());
+        Instruction {opcode: opinfo.opcode, operand, cycles: opinfo.cycles}
     }
 
     fn resolve_operand(self: &mut CPU, operand: Operand) -> ResolvedOperand {
@@ -1082,22 +1190,39 @@ impl CPU {
             Operand::None => ResolvedOperand::None,
             Operand::Accumulator => ResolvedOperand::Accumulator,
             Operand::Immediate { value } => ResolvedOperand::Immediate { value },
-            Operand::Absolute { addr } => ResolvedOperand::Pointer { addr },
-            Operand::AbsoluteX { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.x as u16) },
-            Operand::AbsoluteY { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.y as u16) },
-            Operand::ZeroPage { addr } => ResolvedOperand::Pointer { addr: addr as u16 },
-            Operand::ZeroPageX { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.x) as u16 },
-            Operand::ZeroPageY { base }
-                => ResolvedOperand::Pointer { addr: base.wrapping_add(self.registers.y) as u16 },
+            Operand::Absolute { addr }
+                => ResolvedOperand::Pointer { addr, page_cross: false },
+            Operand::AbsoluteX { base } => {
+                let addr = base.wrapping_add(self.registers.x as u16);
+                ResolvedOperand::Pointer {
+                    addr, page_cross: is_page_cross(base, addr)
+                }
+            },
+            Operand::AbsoluteY { base } => {
+                let addr = base.wrapping_add(self.registers.y as u16);
+                ResolvedOperand::Pointer {
+                    addr, page_cross: is_page_cross(base, addr)
+                }
+            },
+            Operand::ZeroPage { addr }
+                => ResolvedOperand::Pointer { addr: addr as u16, page_cross: false },
+            Operand::ZeroPageX { base } => ResolvedOperand::Pointer {
+                addr: base.wrapping_add(self.registers.x) as u16, page_cross: false
+            },
+            Operand::ZeroPageY { base } => ResolvedOperand::Pointer {
+                addr: base.wrapping_add(self.registers.y) as u16, page_cross: false
+            },
             Operand::Relative { offset } => ResolvedOperand::Relative { offset },
             Operand::IndexedIndirectX { base } => ResolvedOperand::Pointer {
-                addr: self.memory.load_u16_zeropage(base.wrapping_add(self.registers.x))
+                addr: self.memory.load_u16_zeropage(base.wrapping_add(self.registers.x)),
+                page_cross: false
             },
-            Operand::IndirectIndexedY { addr } => ResolvedOperand::Pointer {
-                addr: self.memory.load_u16_zeropage(addr).wrapping_add(self.registers.y as u16)
+            Operand::IndirectIndexedY { src } => {
+                let base = self.memory.load_u16_zeropage(src);
+                let addr = base.wrapping_add(self.registers.y as u16);
+                ResolvedOperand::Pointer {
+                    addr, page_cross: is_page_cross(base, addr)
+                }
             },
             Operand::JMPIndirect { ptr } => ResolvedOperand::JMPIndirect { ptr }
         }
@@ -1107,7 +1232,7 @@ impl CPU {
         match operand {
             ResolvedOperand::Accumulator => self.registers.a,
             ResolvedOperand::Immediate { value } => value,
-            ResolvedOperand::Pointer { addr } => self.memory.load_u8(addr),
+            ResolvedOperand::Pointer { addr, .. } => self.memory.load_u8(addr),
             _ => panic!("Cannot load from {operand:?}")
         }
     }
@@ -1115,7 +1240,7 @@ impl CPU {
     fn store_to_operand(self: &mut CPU, operand: ResolvedOperand, val: u8) {
         match operand {
             ResolvedOperand::Accumulator => self.registers.a = val,
-            ResolvedOperand::Pointer { addr } => self.memory.store_u8(addr, val),
+            ResolvedOperand::Pointer { addr, .. } => self.memory.store_u8(addr, val),
             _ => panic!("Cannot store to {operand:?}")
         }
     }
@@ -1140,10 +1265,17 @@ impl CPU {
     }
 
     fn do_branch(self: &mut CPU, operand: ResolvedOperand) {
-        self.registers.pc = self.registers.pc.wrapping_add(match operand {
+        // branching takes one extra cycle
+        self.cycles += 1;
+        let new_pc = self.registers.pc.wrapping_add(match operand {
             ResolvedOperand::Relative { offset } => offset,
             _ => panic!("Relative operand required for branch")
         } as i16 as u16);
+        // branching to a new page also takes an extra cycle
+        if is_page_cross(self.registers.pc, new_pc) {
+            self.cycles += 1;
+        }
+        self.registers.pc = new_pc;
     }
 
     fn trigger_interrupt(self: &mut CPU, interrupt_type: InterruptType) {
@@ -1161,6 +1293,12 @@ impl CPU {
 
     fn execute_instruction(self: &mut CPU, instruction: Instruction) {
         let operand = self.resolve_operand(instruction.operand);
+        self.cycles += instruction.cycles;
+        if let ResolvedOperand::Pointer { page_cross, .. } = operand {
+            if page_cross && opcode_has_cross_penalty(instruction.opcode) {
+                self.cycles += 1;
+            }
+        }
         match instruction.opcode {
             Opcode::BRK => {
                 self.registers.pc = self.registers.pc.wrapping_add(1);
@@ -1188,7 +1326,7 @@ impl CPU {
             Opcode::JSR => {
                 self.push_u16(self.registers.pc.wrapping_sub(1));
                 self.registers.pc = match operand {
-                    ResolvedOperand::Pointer { addr } => addr,
+                    ResolvedOperand::Pointer { addr, .. } => addr,
                     _ => panic!("JSR requires pointer operand, not {operand:?}")
                 };
             },
@@ -1237,7 +1375,7 @@ impl CPU {
             Opcode::PHA => self.push_u8(self.registers.a),
             Opcode::JMP => {
                 self.registers.pc = match operand {
-                    ResolvedOperand::Pointer { addr } => addr,
+                    ResolvedOperand::Pointer { addr, .. } => addr,
                     ResolvedOperand::JMPIndirect { ptr } => {
                         let low = self.memory.load_u8(ptr);
                         let high = self.memory.load_u8(if (ptr & 0xFF) == 0xFF {
@@ -1379,7 +1517,7 @@ impl CPU {
             },
             Opcode::SBC => {
                 let o1 = self.registers.a;
-                // the only difference between this and addition is the bitwise NOT
+                // the only difference between this and ADC is the bitwise NOT
                 let o2 = !self.load_operand(operand);
                 let (v1, carry1) = o1.overflowing_add(o2);
                 let (v2, carry2) = v1.overflowing_add(if self.registers.p.c {1} else {0});
@@ -1410,20 +1548,27 @@ impl CPU {
         }
     }
 
-    fn execute_next_instruction(self: &mut CPU) {
+    fn execute_next_instruction(self: &mut CPU, frame_count: u64) {
+        let addr = self.registers.pc;
+        // let cycles = self.cycles;
+
         let instruction = self.decode_instruction();
         
         #[cfg(feature = "instr_log")]
         {
             // should this be a ring buffer? yes
             // do I care? no
-            self.instr_log.push(InstrLogItem { instruction, addr: self.registers.pc });
+            self.instr_log.push(InstrLogItem { instruction, addr });
             if self.instr_log.len() > 10 {
                 self.instr_log.remove(0);
             }
         }
 
         self.execute_instruction(instruction);
+
+        // println!("{:0>4X}  {:<41} f{}      c{:<12} A:{:0>2X} X:{:0>2X} Y:{:0>2X}",
+        //     addr, format!("{}", instruction), frame_count, cycles,
+        //     self.registers.a, self.registers.x, self.registers.y);
     }
 
     fn pull_nmi(&mut self, on: bool) {
@@ -1466,8 +1611,13 @@ impl State {
 
         let mut ppu_memmap = PPUMemMap::empty();
 
-        let chr_rom = ROMMemDev::new(cartridge.chr_rom);
-        ppu_memmap.place_dev(MemDev::ROM {dev: chr_rom}, 0x0..=0x1FFF);
+        if cartridge.chr_rom.len() == 0 {
+            let chr_ram = RAMMemDev::new(0x2000);
+            ppu_memmap.place_dev(MemDev::RAM {dev: chr_ram}, 0x0..=0x1FFF);
+        } else {
+            let chr_rom = ROMMemDev::new(cartridge.chr_rom);
+            ppu_memmap.place_dev(MemDev::ROM {dev: chr_rom}, 0x0..=0x1FFF);
+        }
         
         let nametable1 = RAMMemDev::new(0x400);
         let nametable2 = RAMMemDev::new(0x400);
@@ -1509,12 +1659,14 @@ impl State {
             x: 0,
             w: false,
 
+            sprite_overflow_flag: false,
             sprite_0_hit_flag: false,
             vblank_flag: false,
 
             oam: [0; 256],
             oam_addr: 0,
             oam_dma_request: Option::None,
+            next_sprites: EvaluatedSprites::empty(),
 
             memory: ppu_memmap,
             read_buffer: 0,
@@ -1555,12 +1707,16 @@ impl State {
                     pc: 0,
                 },
                 memory: cpu_memmap,
+                cycles: 0,
                 last_nmi: false,
                 #[cfg(feature = "instr_log")]
                 instr_log: vec![],
             },
             ppu,
-            controllers
+            controllers,
+            master_cycles: 0,
+            scanline: 0,
+            frame_count: 0,
         });
 
         state.cpu.init_pc();
@@ -1579,6 +1735,8 @@ impl State {
             self.cpu.memory.store_u8(0x2004u16, val);
         }
         self.ppu.borrow_mut().oam_dma_request = Option::None;
+
+        self.cpu.cycles += 513;
     }
 
     fn update_nmi(&mut self) {
@@ -1587,22 +1745,38 @@ impl State {
     }
 
     fn execute_instruction(&mut self) {
-        self.cpu.execute_next_instruction();
-        self.update_oam_dma();
         self.update_nmi();
+        self.cpu.execute_next_instruction(self.frame_count);
+        self.update_oam_dma();
     }
 
-    fn execute_instructions(&mut self, count: u32) {
-        for i in 0..count {
+    fn run_scanline(&mut self, scanline: usize) {
+        if self.scanline != scanline {
+            panic!("Expected scanline {} next, not scanline {}", self.scanline, scanline);
+        }
+        let mut scanline_dots = if self.frame_count % 2 == 1 && scanline == 261
+            {340} else {341};
+        let end_master_cycles = self.master_cycles + scanline_dots * 4;
+        let end_cpu_cycles = end_master_cycles / 12;
+        while self.cpu.cycles < end_cpu_cycles {
             self.execute_instruction();
         }
+        self.master_cycles = end_master_cycles;
+        self.scanline = (self.scanline + 1) % 262;
     }
 
     fn end_vblank(&mut self) {
         let mut ppu = self.ppu.borrow_mut();
-        ppu.vblank_flag = false;
+        ppu.sprite_overflow_flag = false;
         ppu.sprite_0_hit_flag = false;
-        ppu.v = ppu.t;
+        ppu.vblank_flag = false;
+    }
+
+    fn init_ppu_v(&mut self) {
+        let mut ppu = self.ppu.borrow_mut();
+        if ppu.mask.render_background || ppu.mask.render_sprites {
+            ppu.v = ppu.t;
+        }
     }
 
     fn draw_scanline(&mut self, output: &mut FrameOutput, y: usize) {
@@ -1617,23 +1791,12 @@ impl State {
             return;
         }
 
-        let mut sprites: Vec<Sprite> = Vec::with_capacity(8);
-        let mut sprite_0_present = false;
+        // this technically occurs at dot 257 of the previous scanline
+        ppu.v = (ppu.t & 0b000010000011111)
+            | (ppu.v & 0b111101111100000);
 
-        for n in 0..64 {
-            let sprite = ppu.get_sprite(n);
-            let bottom_y = sprite.y.saturating_add(ppu.sprite_height as u8);
-            if !(sprite.y..bottom_y).contains(&(y as u8)) {
-                continue;
-            }
-            sprites.push(sprite);
-            if n == 0 {
-                sprite_0_present = true;
-            }
-            if sprites.len() == 8 {
-                break;
-            }
-        }
+        let next_sprites = ppu.evaluate_sprites(y);
+        let sprites = mem::replace(&mut ppu.next_sprites, next_sprites);
 
         let mut fine_y = ppu.v >> 12;
         let mut coarse_y = (ppu.v >> 5) & 0b11111;
@@ -1662,8 +1825,8 @@ impl State {
                 }
             }
 
-            if ppu.mask.left_8_sprites || x >= 8 {
-                for (i, sprite) in sprites.iter().enumerate() {
+            if ppu.mask.render_sprites && (ppu.mask.left_8_sprites || x >= 8) && y > 0 {
+                for (i, sprite) in sprites.sprites.iter().enumerate() {
                     let Some(pattern_color) = ppu.get_sprite_pixel(*sprite, x, y) else {
                         continue;
                     };
@@ -1678,7 +1841,7 @@ impl State {
                     } else {
                         front_sprite_color = Some(color);
                     }
-                    if (sprite_0_present && i == 0 && x < 255
+                    if (sprites.sprite_0_present && i == 0 && x < 255
                         && !matches!(bg_color, None)) {
                         ppu.sprite_0_hit_flag = true;
                     }
@@ -1724,28 +1887,38 @@ impl State {
             fine_y += 1;
         }
 
-        // update the scroll for the next line
-        ppu.v = (ppu.t & 0b000010000011111)
+        // dot 256
+        ppu.v = (ppu.v & 0b000010000011111)
             | (fine_y << 12)
             | nametable_y_bit
             | (coarse_y << 5);
     }
 
     fn run_frame(&mut self, output: &mut FrameOutput) {
-        // this is an upper bound on how many instruction actually need to be run
-        self.execute_instructions(20000);
+        for y in 0..FRAME_HEIGHT {
+            self.draw_scanline(output, y);
+            
+            // scanlines 0-239
+            self.run_scanline(y);
+        }
+
+        self.run_scanline(240);
+
+        self.ppu.borrow_mut().vblank_flag = true;
+
+        // scanlines 241-260
+        for scanline in 241..=260 {
+            self.run_scanline(scanline);
+        }
 
         self.end_vblank();
 
-        self.execute_instructions(400);
+        // scanline -1/261
+        self.run_scanline(261);
 
-        for y in 0..FRAME_HEIGHT {
-            self.draw_scanline(output, y);
+        self.init_ppu_v();
 
-            self.execute_instructions(200);
-        }
-
-        self.ppu.borrow_mut().vblank_flag = true;
+        self.frame_count += 1;
     }
 
     pub fn to_next_frame(self: &mut State, input: FrameInput) -> Box<FrameOutput> {
