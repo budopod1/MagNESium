@@ -29,24 +29,12 @@ enum SpriteHeight {
     Height16 = 16,
 }
 
-#[derive(Copy, Clone)]
-struct PPUMask {
-    grayscale: bool,
-    left_8_background: bool,
-    left_8_sprites: bool,
-    render_background: bool,
-    render_sprites: bool,
-    emphasize_red: bool,
-    emphasize_green: bool,
-    emphasize_blue: bool,
-}
-
 struct Tile {
     id: u8,
     palette: u8,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 struct Sprite {
     y: u8,
     tile_idx: u8,
@@ -71,14 +59,21 @@ impl EvaluatedSprites {
 
 struct PPU {
     io_latch: u8,
-    mask: PPUMask,
 
     vram_incr: VRAMIncr,
     sprite_pattern_table: PatternTable,
     bg_pattern_table: PatternTable,
     sprite_height: SpriteHeight,
     enable_vblank_nmi: bool,
-    
+
+    left_8_background: bool,
+    left_8_sprites: bool,
+    render_background: bool,
+    render_sprites: bool,
+    emphasize_red: bool,
+    emphasize_green: bool,
+    emphasize_blue: bool,
+
     v: u16,
     t: u16,
     x: u8,
@@ -92,6 +87,8 @@ struct PPU {
     oam_addr: u8,
     oam_dma_request: Option<u8>,
     next_sprites: EvaluatedSprites,
+
+    palette: Rc<RefCell<PaletteRAM>>,
 
     memory: PPUMemMap,
     read_buffer: u8,
@@ -132,13 +129,18 @@ struct IORegistersMemDev {
     controllers: Rc<RefCell<Controllers>>,
 }
 
+struct PaletteRAM {
+    data: [u8; 0x20],
+    grayscale: bool,
+}
+
 enum MemDev {
     RAM {dev: RAMMemDev},
     OpenBus,
     ROM {dev: ROMMemDev},
     PPURegisters {ppu: Rc<RefCell<PPU>>},
     IORegisters {dev: IORegistersMemDev},
-    PaletteRAM {bytes: [u8; 0x20]},
+    PaletteRAM {palette: Rc<RefCell<PaletteRAM>>},
     Log
 }
 
@@ -393,25 +395,6 @@ impl PatternTable {
     }
 }
 
-impl PPUMask {
-    fn from_byte(val: u8) -> PPUMask {
-        PPUMask {
-            grayscale: (val & 0x1) != 0,
-            left_8_background: (val & 0x2) != 0,
-            left_8_sprites: (val & 0x4) != 0,
-            render_background: (val & 0x8) != 0,
-            render_sprites: (val & 0x10) != 0,
-            emphasize_red: (val & 0x20) != 0,
-            emphasize_green: (val & 0x40) != 0,
-            emphasize_blue: (val & 0x80) != 0,
-        }
-    }
-
-    fn default() -> PPUMask {
-        PPUMask::from_byte(0)
-    }
-}
-
 impl PPU {
     fn incr_ppu_addr(self: &mut PPU) {
         let incr = self.vram_incr as u16;
@@ -431,10 +414,17 @@ impl PPU {
             },
             0x4 => self.oam[self.oam_addr as usize],
             0x7 => {
-                let result = self.read_buffer;
-                self.read_buffer = self.memory.load_u8(self.v);
-                self.incr_ppu_addr();
-                result
+                if (self.v & 0x3000) == 0x3000 {
+                    self.read_buffer = self.memory.load_u8(self.v & 0x2FFF);
+                    let result = self.memory.load_u8(self.v);
+                    self.incr_ppu_addr();
+                    result | (self.io_latch & 0b11000000)
+                } else {
+                    let result = self.read_buffer;
+                    self.read_buffer = self.memory.load_u8(self.v);
+                    self.incr_ppu_addr();
+                    result
+                }
             },
             _ => self.io_latch,
         };
@@ -462,7 +452,16 @@ impl PPU {
                 // ignore bit 6
                 self.enable_vblank_nmi = (val & 0x80) != 0;
             },
-            0x1 => self.mask = PPUMask::from_byte(val),
+            0x1 => {
+                self.palette.borrow_mut().grayscale = (val & 0x1) != 0;
+                self.left_8_background = (val & 0x2) != 0;
+                self.left_8_sprites = (val & 0x4) != 0;
+                self.render_background = (val & 0x8) != 0;
+                self.render_sprites = (val & 0x10) != 0;
+                self.emphasize_red = (val & 0x20) != 0;
+                self.emphasize_green = (val & 0x40) != 0;
+                self.emphasize_blue = (val & 0x80) != 0;
+            },
             // 0x2002 is read only
             0x3 => self.oam_addr = val,
             0x4 => {
@@ -504,14 +503,9 @@ impl PPU {
     }
 
     fn get_palette_color(&mut self, palette_no: u8, entry_no: u8, is_sprite: bool) -> u8 {
-        let addr = 0x3F00 | ((palette_no as u16) << 2) | (entry_no as u16)
+        let addr = (palette_no << 2) | entry_no
             | if is_sprite {0x10} else {0};
-        let mut color = self.memory.load_u8(addr);
-        if self.mask.grayscale {
-            color & 0x30
-        } else {
-            color
-        }
+        self.palette.borrow().read(addr)
     }
 
     fn get_tile(
@@ -572,8 +566,10 @@ impl PPU {
             return None;
         }
         let fine_x = x_off as u8;
-        let y_off = y - 1 - (sprite.y as usize);
-        // y has already been checked for range
+        let y_off = y as i64 - (sprite.y as i64 + 1);
+        if y_off < 0 || y_off >= self.sprite_height as i64 {
+            return None;
+        }
         let mut fine_y = y_off as u16;
         if sprite.flip_y {
             fine_y = (self.sprite_height as u16 - 1) - fine_y;
@@ -606,7 +602,15 @@ impl PPU {
             }
         }
 
+        self.oam_addr = 0;
+
         EvaluatedSprites {sprites, sprite_0_present}
+    }
+
+    fn prerender(&mut self) {
+        if self.render_background || self.render_sprites {
+            self.v = self.t;
+        }
     }
 }
 
@@ -763,18 +767,29 @@ impl IORegistersMemDev {
     }
 }
 
-fn map_palette_addr(addr: u16) -> usize {
-    // if the address refers to the first entry inside a palette
-    // which always has the first two bits clear
-    (if (addr & 0x3) == 0 {
-        // then we do not make a distrinction between sprite and background
-        // palettes, which are seperated by 0x10
-        addr & 0xF
-    } else {
-        // otherwise, find the index in the palette as normal, given
-        // that the size of the palette RAM is 0x20
-        addr & 0x1F
-    }) as usize
+impl PaletteRAM {
+    fn read(&self, addr: u8) -> u8 {
+        let result = self.data[PaletteRAM::map_palette_addr(addr)];
+        if self.grayscale {result & 0x30} else {result}
+    }
+
+    fn write(&mut self, addr: u8, val: u8) {
+        self.data[PaletteRAM::map_palette_addr(addr)] = val & 0b111111;
+    }
+
+    fn map_palette_addr(addr: u8) -> usize {
+        // if the address refers to the first entry inside a palette
+        // which always has the first two bits clear
+        (if (addr & 0x3) == 0 {
+            // then we do not make a distrinction between sprite and background
+            // palettes, which are seperated by 0x10
+            addr & 0xF
+        } else {
+            // otherwise, find the index in the palette as normal, given
+            // that the size of the palette RAM is 0x20
+            addr & 0x1F
+        }) as usize
+    }
 }
 
 impl MemDev {
@@ -789,8 +804,8 @@ impl MemDev {
                 => ppu.borrow_mut().handle_register_read(addr),
             MemDev::IORegisters { dev }
                 => dev.read(addr, open_bus),
-            MemDev::PaletteRAM { bytes }
-                => bytes[map_palette_addr(addr)],
+            MemDev::PaletteRAM { palette }
+                => palette.borrow().read(addr as u8),
             MemDev::Log => {
                 println!("read {addr:0>4X}");
                 0
@@ -806,8 +821,8 @@ impl MemDev {
                 => ppu.borrow_mut().handle_register_write(addr, val),
             MemDev::IORegisters { dev }
                 => dev.write(addr, val),
-            MemDev::PaletteRAM { bytes }
-                => bytes[map_palette_addr(addr)] = val,
+            MemDev::PaletteRAM { palette }
+                => palette.borrow_mut().write(addr as u8, val),
             MemDev::Log => println!("write {val:0>2X} to {addr:0>4X}"),
             _ => ()
         }
@@ -1642,11 +1657,23 @@ impl State {
             },
         }
 
-        ppu_memmap.place_dev(MemDev::PaletteRAM {bytes: [0; 0x20]}, 0x3F00..=0x3FFF);
+        let palette = Rc::new(RefCell::new(
+            PaletteRAM {data: [0; 0x20], grayscale: false}
+        ));
+        ppu_memmap.place_dev(MemDev::PaletteRAM {
+            palette: Rc::clone(&palette)
+        }, 0x3F00..=0x3FFF);
 
         let ppu = Rc::new(RefCell::new(PPU {
             io_latch: 0,
-            mask: PPUMask::default(),
+            
+            left_8_background: false,
+            left_8_sprites: false,
+            render_background: false,
+            render_sprites: false,
+            emphasize_red: false,
+            emphasize_green: false,
+            emphasize_blue: false,
 
             vram_incr: VRAMIncr::Across,
             sprite_pattern_table: PatternTable::new(false),
@@ -1667,6 +1694,8 @@ impl State {
             oam_addr: 0,
             oam_dma_request: Option::None,
             next_sprites: EvaluatedSprites::empty(),
+
+            palette,
 
             memory: ppu_memmap,
             read_buffer: 0,
@@ -1772,17 +1801,13 @@ impl State {
         ppu.vblank_flag = false;
     }
 
-    fn init_ppu_v(&mut self) {
-        let mut ppu = self.ppu.borrow_mut();
-        if ppu.mask.render_background || ppu.mask.render_sprites {
-            ppu.v = ppu.t;
-        }
-    }
-
     fn draw_scanline(&mut self, output: &mut FrameOutput, y: usize) {
         let mut ppu = self.ppu.borrow_mut();
 
-        if !ppu.mask.render_sprites && !ppu.mask.render_background {
+        let next_sprites = ppu.evaluate_sprites(y);
+        let sprites = mem::replace(&mut ppu.next_sprites, next_sprites);
+
+        if !ppu.render_sprites && !ppu.render_background {
             for x in 0..FRAME_WIDTH {
                 output.picture[x + y * FRAME_WIDTH] = ppu.get_palette_color(
                     0, 0, false
@@ -1794,9 +1819,6 @@ impl State {
         // this technically occurs at dot 257 of the previous scanline
         ppu.v = (ppu.t & 0b000010000011111)
             | (ppu.v & 0b111101111100000);
-
-        let next_sprites = ppu.evaluate_sprites(y);
-        let sprites = mem::replace(&mut ppu.next_sprites, next_sprites);
 
         let mut fine_y = ppu.v >> 12;
         let mut coarse_y = (ppu.v >> 5) & 0b11111;
@@ -1811,7 +1833,7 @@ impl State {
             let mut bg_color = Option::None;
             let mut front_sprite_color = Option::None;
 
-            if ppu.mask.render_background && (ppu.mask.left_8_background || x >= 8) {
+            if ppu.render_background && (ppu.left_8_background || x >= 8) {
                 let nametable_addr = nametable_x_bit | nametable_y_bit;
                 let tile = ppu.get_tile(coarse_x, coarse_y, nametable_addr);
                 let pattern_table = ppu.bg_pattern_table;
@@ -1825,7 +1847,7 @@ impl State {
                 }
             }
 
-            if ppu.mask.render_sprites && (ppu.mask.left_8_sprites || x >= 8) && y > 0 {
+            if ppu.render_sprites && (ppu.left_8_sprites || x >= 8) && y > 0 {
                 for (i, sprite) in sprites.sprites.iter().enumerate() {
                     let Some(pattern_color) = ppu.get_sprite_pixel(*sprite, x, y) else {
                         continue;
@@ -1916,7 +1938,7 @@ impl State {
         // scanline -1/261
         self.run_scanline(261);
 
-        self.init_ppu_v();
+        self.ppu.borrow_mut().prerender();
 
         self.frame_count += 1;
     }
