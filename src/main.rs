@@ -1,19 +1,20 @@
 #![allow(unused)]
 
-use std::{collections::HashSet, error::Error, num::NonZeroU32, path::Path, rc::Rc, time::Duration};
+use std::{collections::HashSet, env, error::Error, fs, num::NonZeroU32, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
 
-use winit::{application::ApplicationHandler, event::WindowEvent, event_loop::{ActiveEventLoop, ControlFlow::{self, WaitUntil}, EventLoop, OwnedDisplayHandle}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
+use rfd::{FileDialog, MessageDialog};
+use winit::{application::ApplicationHandler, dpi::PhysicalSize, event::{KeyEvent, WindowEvent}, event_loop::{ActiveEventLoop, ControlFlow::{self, WaitUntil}, EventLoop, OwnedDisplayHandle}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
 
 mod emu;
 use crate::emu::*;
 
-struct WinitApp<T: FnMut(FrameInput) -> Box<FrameOutput>> {
+struct WinitApp {
     context: softbuffer::Context<OwnedDisplayHandle>,
     window: Option<Rc<Window>>,
     surface_state: Option<softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>>,
-    frame_counter: u64,
-    start: std::time::Instant,
-    frame_fn: T,
+    next_frame_time: Instant,
+    game_state: Option<Box<State>>,
+    paused: bool,
     last_output: Option<Box<FrameOutput>>,
     crop_settings: CropSettings,
     keysdown: HashSet<KeyCode>,
@@ -96,42 +97,253 @@ fn map_palette_color(c: u8) -> u32 {
     }
 }
 
-impl<T: FnMut(FrameInput) -> Box<FrameOutput>> WinitApp<T> {
-    fn generate_frame_output(&mut self) -> Box<FrameOutput> {
-        let frame_input = FrameInput {
-            controller_1: ControllerInput {
-                up: self.keysdown.contains(&KeyCode::KeyW),
-                down: self.keysdown.contains(&KeyCode::KeyS),
-                left: self.keysdown.contains(&KeyCode::KeyA),
-                right: self.keysdown.contains(&KeyCode::KeyD),
-                a: self.keysdown.contains(&KeyCode::Space),
-                b: self.keysdown.contains(&KeyCode::ShiftLeft),
-                select: self.keysdown.contains(&KeyCode::KeyE),
-                start: self.keysdown.contains(&KeyCode::Enter),
-            },
-            controller_2: ControllerInput::unpressed(),
-        };
-        (self.frame_fn)(frame_input)
+impl WinitApp {
+    fn generate_new_frame(&mut self) {
+        if let Some(game_state) = self.game_state.as_mut() {
+            let frame_input = FrameInput {
+                controller_1: ControllerInput {
+                    up: self.keysdown.contains(&KeyCode::KeyW),
+                    down: self.keysdown.contains(&KeyCode::KeyS),
+                    left: self.keysdown.contains(&KeyCode::KeyA),
+                    right: self.keysdown.contains(&KeyCode::KeyD),
+                    a: self.keysdown.contains(&KeyCode::Space),
+                    b: self.keysdown.contains(&KeyCode::ShiftLeft),
+                    select: self.keysdown.contains(&KeyCode::KeyE),
+                    start: self.keysdown.contains(&KeyCode::Enter),
+                },
+                controller_2: ControllerInput::unpressed(),
+            };
+            let output = game_state.as_mut().to_next_frame(frame_input);
+            self.last_output = Option::Some(output);
+        } else {
+            self.last_output = Option::None;
+        }
     }
 
     fn get_frame_output(&mut self) -> &FrameOutput {
-        let frames_len = Duration::from_secs_f64(self.frame_counter as f64 / 60.0);
-        let is_frame_wanted = std::time::Instant::now() > self.start + frames_len;
-        if matches!(self.last_output, Option::None) || is_frame_wanted {
-            self.last_output = Option::Some(self.generate_frame_output());
-            self.frame_counter += 1;
+        let now = Instant::now();
+        if !self.paused && now > self.next_frame_time {
+            self.generate_new_frame();
+            self.next_frame_time = now.max(
+                self.next_frame_time + Duration::from_secs_f64(1.0 / 60.0)
+            );
         }
-        self.last_output.as_ref().unwrap()
+        self.last_output.get_or_insert_default()
+    }
+
+    fn redraw(&mut self, size: PhysicalSize<u32>) {
+
+        let frame_output = self.get_frame_output();
+        let pic = frame_output.picture;
+
+        let Some(surface) = self.surface_state.as_mut() else {
+            eprintln!("RedrawRequested fired before Resumed or after Suspended");
+            return;
+        };
+
+        surface
+            .resize(
+                NonZeroU32::new(size.width).unwrap(),
+                NonZeroU32::new(size.height).unwrap(),
+            )
+            .unwrap();
+
+        let mut wrapped_buffer = surface.buffer_mut().unwrap();
+        let buf_width = wrapped_buffer.width().get() as usize;
+        let buf_height = wrapped_buffer.height().get() as usize;
+        let buf: &mut [u32] = &mut wrapped_buffer;
+
+        // fill the background with black
+        buf.fill(0);
+
+        let crop = &self.crop_settings;
+        let show_width = FRAME_WIDTH - crop.left_crop - crop.right_crop;
+        let show_height = FRAME_HEIGHT - crop.top_crop - crop.bottom_crop;
+
+        let buf_ratio = buf_width as f32 / buf_height as f32;
+        let show_ratio = show_width as f32 / show_height as f32;
+
+        let mut start_x = 0;
+        let mut start_y = 0;
+
+        let inset_width;
+        let inset_height;
+        let scale;
+        if show_ratio > buf_ratio {
+            inset_width = buf_width;
+            scale = buf_width as f32 / show_width as f32;
+            inset_height = (scale * show_height as f32) as usize;
+            start_y = (buf_height - inset_height) / 2;
+        } else {
+            inset_height = buf_height;
+            scale = buf_height as f32 / show_height as f32;
+            inset_width = (scale * show_width as f32) as usize;
+            start_x = (buf_width - inset_width) / 2;
+        }
+
+        let buf_offset = start_x + start_y * buf_width;
+
+        let x_map: Vec<usize> = (0..inset_width)
+            .map(|inset_x| (inset_x as f32 / scale) as usize + crop.left_crop)
+            .collect();
+
+        for inset_y in 0..inset_height {
+            let pic_y = (inset_y as f32 / scale) as usize + crop.top_crop;
+            let mut buf_i = inset_y * buf_width + buf_offset;
+            for inset_x in 0..inset_width {
+                let pic_x = x_map[inset_x];
+                let pic_i = pic_x + pic_y * FRAME_WIDTH;
+                buf[buf_i] = map_palette_color(pic[pic_i]);
+                buf_i += 1;
+            }
+        }
+
+        wrapped_buffer.present().unwrap();
+    }
+
+    fn load_nes_file(&mut self, path: &PathBuf) {
+        let cartridge_result = CartridgeInfo::load(Path::new(path));
+        let cartridge = match cartridge_result {
+            Err(e) => {
+                MessageDialog::new()
+                    .set_title("Error")
+                    .set_description(format!("Could not load file:\n{}", e))
+                    .show();
+                return;
+            },
+            Ok(cartridge) => cartridge
+        };
+        self.game_state = Some(State::initial_from_cartridge(cartridge));
+    }
+
+    fn load_mg_file(&mut self, path: &PathBuf) {
+        let serialized = match fs::read(path) {
+            Ok(data) => data,
+            Err(e) => {
+                MessageDialog::new()
+                    .set_title("Error")
+                    .set_description(format!("Could not load file:\n{}", e))
+                    .show();
+                return;
+            }
+        };
+
+        let deserialize_result = postcard::from_bytes(&serialized);
+        serde_rc::clear_storage();
+        let state = match deserialize_result {
+            Ok(data) => Box::new(data),
+            Err(e) => {
+                MessageDialog::new()
+                    .set_title("Error")
+                    .set_description(format!("Could not load file:\n{}", e))
+                    .show();
+                return;
+            }
+        };
+
+        self.game_state = Some(state);
+    }
+
+    fn load_state(&mut self) {
+        let maybe_path = FileDialog::new()
+            .add_filter("iNES or MagNESium", &["nes", "mg"])
+            .set_title("Choose an NES ROM or Savestate")
+            .set_directory(env::current_dir().unwrap())
+            .pick_file();
+        let Some(path) = maybe_path else {
+            return;
+        };
+        let maybe_extension = path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase());
+        match maybe_extension.as_ref().map(|s| s.as_str()) {
+            Some("nes") => self.load_nes_file(&path),
+            Some("mg") => self.load_mg_file(&path),
+            _ => {
+                MessageDialog::new()
+                    .set_title("Error")
+                    .set_description("Only .nes files can be loaded")
+                    .show();
+            }
+        }
+    }
+
+    fn save_state(&mut self) {
+        let Some(state) = self.game_state.as_ref() else {
+            return;
+        };
+
+        let maybe_path = FileDialog::new()
+            .add_filter("MagNESium", &["mg"])
+            .set_title("Create Savestate")
+            .set_directory(env::current_dir().unwrap())
+            .save_file();
+        let Some(mut path) = maybe_path else {
+            return;
+        };
+        if path.extension().is_none() {
+            path = path.with_extension("mg");
+        }
+
+        let serialize_result = postcard::to_allocvec(state);
+        serde_rc::clear_storage();
+        let serialized = match serialize_result {
+            Ok(serialized) => serialized,
+            Err(e) => {
+                MessageDialog::new()
+                    .set_title("Error")
+                    .set_description(format!("Could not save file:\n{}", e))
+                    .show();
+                return;
+            }
+        };
+        
+        if let Err(e) = fs::write(path, serialized) {
+            MessageDialog::new()
+                .set_title("Error")
+                .set_description(format!("Could not save file:\n{}", e))
+                .show();
+        }
+    }
+
+    fn keyboard_input(&mut self, event: KeyEvent) {
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return;
+        };
+        if self.keysdown.contains(&KeyCode::ControlLeft) && event.state.is_pressed() {
+            match code {
+                KeyCode::Space => {
+                    self.paused = !self.paused;
+                    return; // do not register space as pressed
+                },
+                KeyCode::KeyO => {
+                    self.keysdown.clear();
+                    self.load_state();
+                    return;
+                },
+                KeyCode::KeyS => {
+                    self.keysdown.clear();
+                    self.save_state();
+                    return;
+                },
+                _ => ()
+            };
+        }
+        if event.state.is_pressed() {
+            self.keysdown.insert(code);
+        } else {
+            self.keysdown.remove(&code);
+        }
     }
 }
 
-impl<T: FnMut(FrameInput) -> Box<FrameOutput>> ApplicationHandler for WinitApp<T> {
+impl ApplicationHandler for WinitApp {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         debug_assert!(self.window.is_none());
         let window = Rc::new(
             el.create_window(Window::default_attributes()).unwrap()
         );
-        window.set_title("Emulator");
+        window.set_title("MagNESium");
         self.window = Some(Rc::clone(&window));
         self.surface_state = Some(
             softbuffer::Surface::new(&self.context, window).unwrap()
@@ -155,88 +367,10 @@ impl<T: FnMut(FrameInput) -> Box<FrameOutput>> ApplicationHandler for WinitApp<T
                 let size = window.inner_size();
                 window.request_redraw();
 
-                let frame_output = self.get_frame_output();
-                let pic = frame_output.picture;
-
-                let Some(surface) = self.surface_state.as_mut() else {
-                    eprintln!("RedrawRequested fired before Resumed or after Suspended");
-                    return;
-                };
-
-                surface
-                    .resize(
-                        NonZeroU32::new(size.width).unwrap(),
-                        NonZeroU32::new(size.height).unwrap(),
-                    )
-                    .unwrap();
-
-                let mut wrapped_buffer = surface.buffer_mut().unwrap();
-                let buf_width = wrapped_buffer.width().get() as usize;
-                let buf_height = wrapped_buffer.height().get() as usize;
-                let buf: &mut [u32] = &mut wrapped_buffer;
-
-                // fill the background with black
-                buf.fill(0);
-
-                let crop = &self.crop_settings;
-                let show_width = FRAME_WIDTH - crop.left_crop - crop.right_crop;
-                let show_height = FRAME_HEIGHT - crop.top_crop - crop.bottom_crop;
-
-                let buf_ratio = buf_width as f32 / buf_height as f32;
-                let show_ratio = show_width as f32 / show_height as f32;
-
-                let mut start_x = 0;
-                let mut start_y = 0;
-
-                let inset_width;
-                let inset_height;
-                let scale;
-                if show_ratio > buf_ratio {
-                    inset_width = buf_width;
-                    scale = buf_width as f32 / show_width as f32;
-                    inset_height = (scale * show_height as f32) as usize;
-                    start_y = (buf_height - inset_height) / 2;
-                } else {
-                    inset_height = buf_height;
-                    scale = buf_height as f32 / show_height as f32;
-                    inset_width = (scale * show_width as f32) as usize;
-                    start_x = (buf_width - inset_width) / 2;
-                }
-
-                let buf_offset = start_x + start_y * buf_width;
-
-                let x_map: Vec<usize> = (0..inset_width)
-                    .map(|inset_x| (inset_x as f32 / scale) as usize + crop.left_crop)
-                    .collect();
-
-                for inset_y in 0..inset_height {
-                    let pic_y = (inset_y as f32 / scale) as usize + crop.top_crop;
-                    let mut buf_i = inset_y * buf_width + buf_offset;
-                    for inset_x in 0..inset_width {
-                        let pic_x = x_map[inset_x];
-                        let pic_i = pic_x + pic_y * FRAME_WIDTH;
-                        buf[buf_i] = map_palette_color(pic[pic_i]);
-                        buf_i += 1;
-                    }
-                }
-
-                wrapped_buffer.present().unwrap();
-
-                #[cfg(feature = "track_fps")]
-                {
-                    let elapsed = std::time::Instant::now() - self.start;
-                    println!("{}", self.frame_counter as f32 / elapsed.as_secs_f32());
-                }
+                self.redraw(size);
             }
             WindowEvent::KeyboardInput { device_id: _, event, is_synthetic: _ } => {
-                let PhysicalKey::Code(code) = event.physical_key else {
-                    return;
-                };
-                if event.state.is_pressed() {
-                    self.keysdown.insert(code);
-                } else {
-                    self.keysdown.remove(&code);
-                }
+                self.keyboard_input(event);
             }
             WindowEvent::CloseRequested
                 => el.exit(),
@@ -252,7 +386,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let cartridge = CartridgeInfo::load(path)?;
 
-    let mut state = State::initial_from_cartridge(cartridge);
+    let mut game_state = State::initial_from_cartridge(cartridge);
 
     let event_loop = EventLoop::new().unwrap();
 
@@ -264,9 +398,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         context,
         window: Option::None,
         surface_state: Option::None,
-        frame_counter: 0,
-        start: std::time::Instant::now(),
-        frame_fn: |input| state.to_next_frame(input),
+        next_frame_time: Instant::now(),
+        game_state: Option::Some(game_state),
+        paused: false,
         last_output: Option::None,
         crop_settings: CropSettings {
             left_crop: 0,

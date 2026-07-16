@@ -1,4 +1,5 @@
 use std::{cell::RefCell, fmt::{self, write}, fs, io, mem, ops::Add, path::Path, rc::Rc, time::Duration};
+use serde::{Deserialize, Serialize};
 
 enum NametableMirroring {
     Horizontal,
@@ -11,19 +12,19 @@ pub struct CartridgeInfo {
     nametable_mirroring: NametableMirroring
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Deserialize, Serialize)]
 enum VRAMIncr {
     Across = 1,
     Down = 32,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Deserialize, Serialize)]
 enum PatternTable {
     First,
     Second
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Deserialize, Serialize)]
 enum SpriteHeight {
     Height8 = 8,
     Height16 = 16,
@@ -34,7 +35,7 @@ struct Tile {
     palette: u8,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Deserialize, Serialize)]
 struct Sprite {
     y: u8,
     tile_idx: u8,
@@ -46,17 +47,13 @@ struct Sprite {
     x: u8,
 }
 
+#[derive(Deserialize, Serialize)]
 struct EvaluatedSprites {
     sprites: Vec<Sprite>,
     sprite_0_present: bool
 }
 
-impl EvaluatedSprites {
-    fn empty() -> EvaluatedSprites {
-        EvaluatedSprites {sprites: vec![], sprite_0_present: false}
-    }
-}
-
+#[derive(Deserialize, Serialize)]
 struct PPU {
     io_latch: u8,
 
@@ -83,18 +80,20 @@ struct PPU {
     sprite_0_hit_flag: bool,
     vblank_flag: bool,
 
+    #[serde(with = "serde_arrays")]
     oam: [u8; 256],
     oam_addr: u8,
     oam_dma_request: Option<u8>,
     next_sprites: EvaluatedSprites,
 
+    #[serde(with = "serde_rc")]
     palette: Rc<RefCell<PaletteRAM>>,
 
     memory: PPUMemMap,
     read_buffer: u8,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Deserialize, Serialize)]
 struct Flags {
     c: bool,
     z: bool,
@@ -104,7 +103,7 @@ struct Flags {
     n: bool,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Deserialize, Serialize)]
 struct Registers {
     a: u8,
     x: u8,
@@ -114,38 +113,47 @@ struct Registers {
     pc: u16,
 }
 
+#[derive(Deserialize, Serialize)]
 struct RAMMemDev {
     bytes: Vec<u8>,
     mask: u16
 }
 
+#[derive(Deserialize, Serialize)]
 struct ROMMemDev {
     bytes: Vec<u8>,
     mask: u16
 }
 
+#[derive(Deserialize, Serialize)]
 struct IORegistersMemDev {
+    #[serde(with = "serde_rc")]
     ppu: Rc<RefCell<PPU>>,
+    #[serde(with = "serde_rc")]
     controllers: Rc<RefCell<Controllers>>,
 }
 
+#[derive(Deserialize, Serialize)]
 struct PaletteRAM {
     data: [u8; 0x20],
     grayscale: bool,
 }
 
+#[derive(Deserialize, Serialize)]
 enum MemDev {
     RAM {dev: RAMMemDev},
     OpenBus,
     ROM {dev: ROMMemDev},
-    PPURegisters {ppu: Rc<RefCell<PPU>>},
+    PPURegisters {#[serde(with = "serde_rc")] ppu: Rc<RefCell<PPU>>},
     IORegisters {dev: IORegistersMemDev},
-    PaletteRAM {palette: Rc<RefCell<PaletteRAM>>},
+    PaletteRAM {#[serde(with = "serde_rc")] palette: Rc<RefCell<PaletteRAM>>},
     Log
 }
 
+#[derive(Deserialize, Serialize)]
 struct MemMap<const N: usize> {
     devs: Vec<MemDev>,
+    #[serde(with = "serde_arrays")]
     mapping: [u8; N],
     last_read: u8
 }
@@ -174,6 +182,7 @@ struct InstrLogItem {
     addr: u16,
 }
 
+#[derive(Deserialize, Serialize)]
 struct CPU {
     registers: Registers,
     memory: CPUMemMap,
@@ -183,7 +192,7 @@ struct CPU {
     instr_log: Vec<InstrLogItem>,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Deserialize, Serialize)]
 pub struct ControllerInput {
     pub up: bool,
     pub down: bool,
@@ -207,6 +216,7 @@ pub struct FrameOutput {
     pub picture: [u8; FRAME_WIDTH * FRAME_HEIGHT]
 }
 
+#[derive(Deserialize, Serialize)]
 struct Controllers {
     input_1: ControllerInput,
     input_2: ControllerInput,
@@ -215,9 +225,12 @@ struct Controllers {
     out_buffer_2: u8,
 }
 
+#[derive(Deserialize, Serialize)]
 pub struct State {
     cpu: CPU,
+    #[serde(with = "serde_rc")]
     ppu: Rc<RefCell<PPU>>,
+    #[serde(with = "serde_rc")]
     controllers: Rc<RefCell<Controllers>>,
     scanline: usize,
     master_cycles: u64,
@@ -392,6 +405,13 @@ impl PatternTable {
             PatternTable::First => 0,
             PatternTable::Second => 0x1000,
         }
+    }
+}
+
+
+impl EvaluatedSprites {
+    fn empty() -> EvaluatedSprites {
+        EvaluatedSprites {sprites: vec![], sprite_0_present: false}
     }
 }
 
@@ -1614,6 +1634,12 @@ impl ControllerInput {
     }
 }
 
+impl Default for Box<FrameOutput> {
+    fn default() -> Self {
+        Box::new(FrameOutput {picture: [0; FRAME_WIDTH * FRAME_HEIGHT]})
+    }
+}
+
 impl State {
     pub fn initial_from_cartridge(cartridge: CartridgeInfo) -> Box<State> {
         let controllers = Rc::new(RefCell::new(Controllers {
@@ -1942,20 +1968,18 @@ impl State {
 
         self.frame_count += 1;
     }
-
-    pub fn to_next_frame(self: &mut State, input: FrameInput) -> Box<FrameOutput> {
+    
+    pub fn to_next_frame(&mut self, input: FrameInput) -> Box<FrameOutput> {
         let mut controllers = self.controllers.borrow_mut();
         controllers.input_1 = input.controller_1;
         controllers.input_2 = input.controller_2;
         drop(controllers);
 
 
-        let mut output = Box::new(FrameOutput {
-            picture: [0; FRAME_WIDTH * FRAME_HEIGHT]
-        });
+        let mut output = Box::default();
 
         self.run_frame(&mut output);
 
         output
-    }
+    } 
 }
