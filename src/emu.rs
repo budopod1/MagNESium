@@ -212,6 +212,7 @@ pub struct FrameInput {
 pub const FRAME_WIDTH: usize = 256;
 pub const FRAME_HEIGHT: usize = 240;
 
+#[derive(Clone)]
 pub struct FrameOutput {
     pub picture: [u8; FRAME_WIDTH * FRAME_HEIGHT]
 }
@@ -356,8 +357,8 @@ impl CartridgeInfo {
         if contents.len() < 16 {
             return Err(io::Error::other("iNES file has no header"));
         }
-        let prg_rom_size = (contents[4] as usize) * 0x4000;
-        let chr_rom_size = (contents[5] as usize) * 0x2000;
+        let prg_rom_size = (contents[4] as usize) << 14;
+        let chr_rom_size = (contents[5] as usize) << 13;
         let flags6 = contents[6];
         let flags7 = contents[7];
         
@@ -1634,9 +1635,9 @@ impl ControllerInput {
     }
 }
 
-impl Default for Box<FrameOutput> {
+impl Default for FrameOutput {
     fn default() -> Self {
-        Box::new(FrameOutput {picture: [0; FRAME_WIDTH * FRAME_HEIGHT]})
+        FrameOutput {picture: [0; FRAME_WIDTH * FRAME_HEIGHT]}
     }
 }
 

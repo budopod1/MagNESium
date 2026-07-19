@@ -1,6 +1,6 @@
 #![allow(unused)]
 
-use std::{collections::HashSet, env, error::Error, fs, num::NonZeroU32, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
+use std::{cell::RefCell, collections::HashSet, env, error::Error, fs, num::NonZeroU32, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
 
 use rfd::{FileDialog, MessageDialog};
 use winit::{application::ApplicationHandler, dpi::PhysicalSize, event::{KeyEvent, WindowEvent}, event_loop::{ActiveEventLoop, ControlFlow::{self, WaitUntil}, EventLoop, OwnedDisplayHandle}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
@@ -13,8 +13,10 @@ struct WinitApp {
     window: Option<Rc<Window>>,
     surface_state: Option<softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>>,
     next_frame_time: Instant,
+    last_state_path: Option<PathBuf>,
     game_state: Option<Box<State>>,
     paused: bool,
+    frame_advance_requested: bool,
     last_output: Option<Box<FrameOutput>>,
     crop_settings: CropSettings,
     keysdown: HashSet<KeyCode>,
@@ -97,6 +99,30 @@ fn map_palette_color(c: u8) -> u32 {
     }
 }
 
+thread_local! {
+    static DEFAULT_OUTPUT: RefCell<Option<FrameOutput>> = RefCell::default();
+}
+
+fn get_default_output() -> Box<FrameOutput> {
+    Box::new(DEFAULT_OUTPUT.with_borrow_mut(|cached| {
+        cached.get_or_insert_with(|| {
+            let mut output = FrameOutput::default();
+            let mut path = env::current_dir().unwrap();
+            path.push("welcomescreen.bin");
+            let Ok(bytes) = fs::read(path) else {
+                return output;
+            };
+            for (i, out_byte) in output.picture.iter_mut().enumerate() {
+                let Some(byte) = bytes.get(i) else {
+                    break;
+                };
+                *out_byte = *byte;
+            }
+            output
+        }).clone()
+    }))
+}
+
 impl WinitApp {
     fn generate_new_frame(&mut self) {
         if let Some(game_state) = self.game_state.as_mut() {
@@ -109,7 +135,8 @@ impl WinitApp {
                     a: self.keysdown.contains(&KeyCode::Space),
                     b: self.keysdown.contains(&KeyCode::ShiftLeft),
                     select: self.keysdown.contains(&KeyCode::KeyE),
-                    start: self.keysdown.contains(&KeyCode::Enter),
+                    start: self.keysdown.contains(&KeyCode::Enter)
+                        || self.keysdown.contains(&KeyCode::KeyQ),
                 },
                 controller_2: ControllerInput::unpressed(),
             };
@@ -122,13 +149,17 @@ impl WinitApp {
 
     fn get_frame_output(&mut self) -> &FrameOutput {
         let now = Instant::now();
-        if !self.paused && now > self.next_frame_time {
+        let max_speed = self.keysdown.contains(&KeyCode::KeyZ);
+        let wants_new_frame = now > self.next_frame_time || max_speed;
+        if (!self.paused && wants_new_frame) || self.frame_advance_requested {
+            self.frame_advance_requested = false;
             self.generate_new_frame();
-            self.next_frame_time = now.max(
-                self.next_frame_time + Duration::from_secs_f64(1.0 / 60.0)
-            );
+            let frame_duration = Duration::from_secs_f64(1.0 / 60.0);
+            self.next_frame_time = now
+                .max(self.next_frame_time + frame_duration)
+                .min(now + frame_duration);
         }
-        self.last_output.get_or_insert_default()
+        self.last_output.get_or_insert_with(|| get_default_output())
     }
 
     fn redraw(&mut self, size: PhysicalSize<u32>) {
@@ -244,15 +275,7 @@ impl WinitApp {
         self.game_state = Some(state);
     }
 
-    fn load_state(&mut self) {
-        let maybe_path = FileDialog::new()
-            .add_filter("iNES or MagNESium", &["nes", "mg"])
-            .set_title("Choose an NES ROM or Savestate")
-            .set_directory(env::current_dir().unwrap())
-            .pick_file();
-        let Some(path) = maybe_path else {
-            return;
-        };
+    fn load_state_file(&mut self, path: &PathBuf) {
         let maybe_extension = path.extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_lowercase());
@@ -266,6 +289,19 @@ impl WinitApp {
                     .show();
             }
         }
+    }
+
+    fn load_state(&mut self) {
+        let maybe_path = FileDialog::new()
+            .add_filter("iNES or MagNESium", &["nes", "mg"])
+            .set_title("Choose an NES ROM or Savestate")
+            .set_directory(env::current_dir().unwrap())
+            .pick_file();
+        let Some(path) = maybe_path else {
+            return;
+        };
+        self.load_state_file(&path);
+        self.last_state_path = Some(path);
     }
 
     fn save_state(&mut self) {
@@ -298,12 +334,14 @@ impl WinitApp {
             }
         };
         
-        if let Err(e) = fs::write(path, serialized) {
+        if let Err(e) = fs::write(&path, serialized) {
             MessageDialog::new()
                 .set_title("Error")
                 .set_description(format!("Could not save file:\n{}", e))
                 .show();
         }
+
+        self.last_state_path = Some(path);
     }
 
     fn keyboard_input(&mut self, event: KeyEvent) {
@@ -326,10 +364,19 @@ impl WinitApp {
                     self.save_state();
                     return;
                 },
+                KeyCode::KeyR => {
+                    if let Some(path) = self.last_state_path.clone() {
+                        self.load_state_file(&path);
+                    }
+                    return;
+                }
                 _ => ()
             };
         }
         if event.state.is_pressed() {
+            if code == KeyCode::KeyF {
+                self.frame_advance_requested = true;
+            }
             self.keysdown.insert(code);
         } else {
             self.keysdown.remove(&code);
@@ -380,14 +427,6 @@ impl ApplicationHandler for WinitApp {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args();
-    let file = args.nth(1).unwrap_or(String::from("SMB1.nes"));
-    let path = Path::new(&file);
-
-    let cartridge = CartridgeInfo::load(path)?;
-
-    let mut game_state = State::initial_from_cartridge(cartridge);
-
     let event_loop = EventLoop::new().unwrap();
 
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -399,8 +438,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         window: Option::None,
         surface_state: Option::None,
         next_frame_time: Instant::now(),
-        game_state: Option::Some(game_state),
+        last_state_path: Option::None,
+        game_state: Option::None,
         paused: false,
+        frame_advance_requested: false,
         last_output: Option::None,
         crop_settings: CropSettings {
             left_crop: 0,
