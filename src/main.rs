@@ -3,10 +3,17 @@
 use std::{cell::RefCell, collections::HashSet, env, error::Error, fs, num::NonZeroU32, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
 
 use rfd::{FileDialog, MessageDialog};
-use winit::{application::ApplicationHandler, dpi::PhysicalSize, event::{KeyEvent, WindowEvent}, event_loop::{ActiveEventLoop, ControlFlow::{self, WaitUntil}, EventLoop, OwnedDisplayHandle}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
+use winit::{application::ApplicationHandler, dpi::{LogicalSize, PhysicalSize}, event::{KeyEvent, WindowEvent}, event_loop::{ActiveEventLoop, ControlFlow::{self, WaitUntil}, EventLoop, OwnedDisplayHandle}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
 
 mod emu;
 use crate::emu::*;
+
+struct CropSettings {
+    left_crop: usize,
+    right_crop: usize,
+    top_crop: usize,
+    bottom_crop: usize,
+}
 
 struct WinitApp {
     context: softbuffer::Context<OwnedDisplayHandle>,
@@ -20,13 +27,6 @@ struct WinitApp {
     last_output: Option<Box<FrameOutput>>,
     crop_settings: CropSettings,
     keysdown: HashSet<KeyCode>,
-}
-
-struct CropSettings {
-    left_crop: usize,
-    right_crop: usize,
-    top_crop: usize,
-    bottom_crop: usize,
 }
 
 fn map_palette_color(c: u8) -> u32 {
@@ -99,6 +99,14 @@ fn map_palette_color(c: u8) -> u32 {
     }
 }
 
+impl CropSettings {
+    fn get_shown_dims(&self) -> (usize, usize) {
+        let show_width = FRAME_WIDTH - self.left_crop - self.right_crop;
+        let show_height = FRAME_HEIGHT - self.top_crop - self.bottom_crop;
+        return (show_width, show_height);
+    }
+}
+
 thread_local! {
     static DEFAULT_OUTPUT: RefCell<Option<FrameOutput>> = RefCell::default();
 }
@@ -163,7 +171,6 @@ impl WinitApp {
     }
 
     fn redraw(&mut self, size: PhysicalSize<u32>) {
-
         let frame_output = self.get_frame_output();
         let pic = frame_output.picture;
 
@@ -188,8 +195,7 @@ impl WinitApp {
         buf.fill(0);
 
         let crop = &self.crop_settings;
-        let show_width = FRAME_WIDTH - crop.left_crop - crop.right_crop;
-        let show_height = FRAME_HEIGHT - crop.top_crop - crop.bottom_crop;
+        let (show_width, show_height) = crop.get_shown_dims();
 
         let buf_ratio = buf_width as f32 / buf_height as f32;
         let show_ratio = show_width as f32 / show_height as f32;
@@ -390,6 +396,12 @@ impl ApplicationHandler for WinitApp {
         let window = Rc::new(
             el.create_window(Window::default_attributes()).unwrap()
         );
+        
+        let (min_width, min_height) = self.crop_settings.get_shown_dims();
+        window.set_min_inner_size(Some(
+            PhysicalSize::new(min_width as u32, min_height as u32)
+        ));
+
         window.set_title("MagNESium");
         self.window = Some(Rc::clone(&window));
         self.surface_state = Some(
